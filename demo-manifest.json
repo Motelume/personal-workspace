@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "example": "study-rooms",
+  "files": {
+    "TASK.md": "d871b3ff135b0aeba4b2c285ce399b82ebc9cf525ce6e78dc2be7d6e5b231ed2",
+    "analysis.py": "f49e9e429a3fac51350e453aefc963d37249fc2b4240bee28c4cbf7c01c48765",
+    "verify.py": "c6c907cabb8efbf948965bfcd97b4400d8758e9f056c318843f1858e6162d50c",
+    "materials/observations.json": "7cf818640194dd32170bfda8cd5c886b41ca48441fda6824aca1ef149edd7e26",
+    "materials/sample-protocol.md": "883ec39c2ff0c0424b803757282e986357005ba6bfbe6ff63b594a558fd7d3dd"
+  }
+}

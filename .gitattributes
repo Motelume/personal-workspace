@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+# Project receipts fingerprint original bytes, including line endings.
+projects/** -text whitespace=trailing-space,space-before-tab,cr-at-eol
+examples/** -text whitespace=trailing-space,space-before-tab,cr-at-eol
+demo-manifest.json -text whitespace=trailing-space,space-before-tab,cr-at-eol

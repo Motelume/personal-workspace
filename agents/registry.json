@@ -1,0 +1,13 @@
+{
+  "codex": "maintainer",
+  "claude": "developer",
+  "deepseek-harness": "maintainer",
+  "deepseek-harness-cli": "maintainer",
+  "opencode": "recorder",
+  "hermes": "recorder",
+  "doubao": "reader",
+  "antigravity-app": "reader",
+  "antigravity-ide": "reader",
+  "antigravity-vscode": "reader",
+  "antigravity-cli": "reader"
+}

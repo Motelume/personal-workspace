@@ -1,0 +1,19 @@
+{
+  "github": {
+    "type": "http",
+    "url": "https://api.githubcopilot.com/mcp/",
+    "headers": {
+      "Authorization": "Bearer ${GITHUB_TOKEN}"
+    }
+  },
+  "wps": {
+    "type": "stdio",
+    "command": "${WPS_MCP_EXECUTABLE}",
+    "args": []
+  },
+  "local": {
+    "type": "stdio",
+    "command": "${LOCAL_MCP_EXECUTABLE}",
+    "args": []
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "skills": {
+    "analysis-review": {
+      "description": "复核数据分析时，按项目目标检查分母、缺测、资料范围和唯一键，独立重算关键结论，并在交接中写明核验结果。",
+      "path": "workflows/analysis.md"
+    },
+    "assignment-paper-workflow": {
+      "description": "从数学建模题目、提交要求和已有结果开始，按该技能推进写作方向、大纲和分节草稿，并保存阶段交接。",
+      "host_skill": "assignment-paper-workflow"
+    },
+    "assignment-paper-quality": {
+      "description": "已有论文草稿需要审校时，对照要求、数据和代码检查正文、公式、图表及编译结果，记录可定位的问题与复核结果。",
+      "host_skill": "assignment-paper-quality"
+    },
+    "assignment-paper-figure-generation": {
+      "description": "论文需要出图时，根据 photo.md 中的图表要求、正式数据和复现脚本生成图件，核对后记录版本与状态。",
+      "host_skill": "assignment-paper-figure-generation"
+    }
+  },
+  "roles": {
+    "evidence-reviewer": "在要引用或交付结论时复核依据。接收待核对的结论、材料路径、方法和当前有效约定，逐项核对后向主 agent 交回结论、证据位置、通过或存疑的理由。原件和正式成果保留原样。"
+  },
+  "settings": {
+    "preserve-approved": "准备修改已定稿的章节或已确认的成果时，先在工作稿中提出修改内容和理由，并保留已确认版本，待用户确认后再更新。",
+    "concise-handoff": "交接时写清最新产物、已做的检查、仍待解决的问题和一条可执行的下一步，附上必要的项目相对路径。"
+  },
+  "defaults": {}
+}
