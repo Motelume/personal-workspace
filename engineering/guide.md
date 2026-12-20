@@ -293,6 +293,28 @@
 
 私人包还保存现有开发文档、受支持的测试脚本、项目记录和接入前的回退凭据。恢复后的私人 `recovery/connections` 和 `recovery/locations-*.json` 仅供核对，可能包含敏感配置与原机路径。不要把私人包、这些文件或私人 Git 历史上传到公开仓库。恢复后先检查实际工作树，再用 `link` 重新关联，核对 `resume` 和 `verify --handoff --project 项目名`，需要时再单独接入客户端。
 
+## 推送前隐私检查
+
+从日常工作区运行下面的命令。使用独立公开副本时，将它放在工作区旁同名加 `-public` 的目录。批量安装会包含该位置已有的仓库，先核对预览中的目标。
+
+```powershell
+.\ws.cmd privacy status
+.\ws.cmd privacy install --all --auto
+.\ws.cmd privacy install --all --auto --apply
+.\ws.cmd privacy check --public
+.\ws.cmd privacy check --project 期末论文
+.\ws.cmd privacy check --project 读书会 --file "work/讨论稿.md"
+```
+
+- 安装只写本机仓库的 `.git/hooks/pre-push` 和工作区的私人设置。私人工作区拒绝直接推送。公开副本和有独立 Git 仓库的项目对每个远端执行相同的检查，包括本地远端。共用同一 Git 仓库的工作树共用钩子，已有钩子、自定义钩子路径和上层仓库均保留。若预览报冲突，自动保护尚未生效。
+- `--auto` 让以后通过 `link` 关联的独立 Git 仓库自动安装。先关联后初始化 Git、移动目录、克隆到新电脑或更换解释器时，运行 `privacy status` 和 `health` 核对。用 `privacy install --project 期末论文 --apply` 补装，公开副本将项目参数换成 `--public`。修改或解除关联前，用 `privacy remove --project 期末论文 --apply` 撤销原钩子。批量撤销并关闭自动安装用 `privacy remove --all --auto --apply`。撤销只匹配本机当前工作区生成的完整脚本。
+- 推送时以 Git 交给钩子的目标引用和对象编号为准，在本机遍历到根提交，包括合并的全部父提交、标签、文件名、正文、提交说明和作者邮箱。逐项检查，首个问题即阻止整次推送。删除引用不发布新内容。手动 `check` 核验本机所有分支及标签，不含未提交改动。没有独立 Git 仓库时可用 `--file` 核验指定的项目内文件。
+- 规则覆盖登记的外部项目名、内部项目的特征名称、私人目录、常见凭据、邮箱和手机号。名称匹配兼顾大小写、全半角及常见分隔符。内置公开示例和不超过七个小写字母的内部项目名不自动作为禁用词。短英文标识按完整单词匹配。五行合成脱敏测试仅按原路径和已复核行指纹识别。Git 提交可用 GitHub 的无回复邮箱。遇到无法核验的历史、非 UTF-8 内容、二进制、超过 8 MiB 的对象、子模块或 LFS 指针会停止。
+- 用 `setup` 初始化后，可在同级私人目录的 `privacy/terms.json` 中用 JSON 字符串数组补充不应公开的别名。确实允许公开的项目 ID 可单独登记到 `privacy/public-projects.json`，只豁免该名称的自动匹配，对所有仓库生效。手工禁用词仍优先。两个文件在本机维护，不随公开包或迁移包转移。
+- 发现旧提交含有私人信息时，先保留私人备份，再从已核对的公开基线重新准备干净提交。只在最新版本中删掉内容仍会被拦截。若真正的密钥已泄露，还应在对应服务撤销或轮换。报告只给出定位信息和规则类别，不回显命中正文。
+
+`release preview/build/verify/sync` 自动使用同一套规则，推送时还会独立检查准备发送的确切提交。普通本地交接、私人备份和 `publish` 归档仍可包含私人资料。自动检查有误报和漏报，发布前仍要核对实际范围。直接使用网页、API、其他克隆或跳过 Git 钩子的客户端不会触发本机保护。
+
 ## 本机服务与分发
 
 `integration list` 列出 GitHub、WPS 和本机 MCP 模板。用 `integration mcp github --apply` 生成含占位符的本机配置。`integration check github` 只检查环境变量或程序。`integration notify "复核完成" --seconds 120 --apply` 设置本机提醒，`integration cancel 计时编号` 取消。`--quiet` 只写通知记录。`gateway-start`、`gateway-status` 和 `gateway-stop` 管理由工作区启动的本地网关，变更操作均需 `--apply`。

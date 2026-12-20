@@ -52,7 +52,9 @@ def overview(root):
 def health(root, clients=False):
     from workspace_connect import directory, linked_checkout, managed_files
     from workspace_skills import inventory
+    from workspace_push import coverage_issues
     issues = check_entries(root)
+    issues.extend(coverage_issues(root))
     for name in DISTRIBUTION:
         path = safe_child(root, name)
         if not path.is_file() or path.stat().st_nlink > 1:

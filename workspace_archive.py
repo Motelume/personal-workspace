@@ -12,6 +12,7 @@ from workspace_common import decode_json, read_json, safe_child, timestamp, vali
 from workspace_runtime import (audit, data_file, dump, file_digest, load, new_id, private_root, required, save,
                                verify_id, identity, check_store)
 from workspace_skills import files, digest, INDEX
+from workspace_privacy import Policy, policy, scan
 
 
 def configure(p, key):
@@ -31,7 +32,10 @@ def signature(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def check_public(name, data):
+def check_public(name, data, rules=None):
+    rules = rules or Policy()
+    rules.path(name)
+    rules.content(data, name)
     # Filenames and binary payloads require equal scrutiny. Unknown binary formats
     # are never silently assumed to be safe.
     if any(part.casefold() in {"projects", "materials", "deliverables", ".git", ".local",
@@ -136,6 +140,7 @@ def required_backup(files, names):
 
 
 def build(root, a, public):
+    rules = policy(root) if public else None
     key = new_id("release" if public else "backup")
     sources = dict(public_files(root, a.skill) if public else private_files(root))
     if not public:
@@ -148,7 +153,7 @@ def build(root, a, public):
             raise ValueError("拒绝共享链接文件 " + name)
         data = path if isinstance(path, bytes) else path.read_bytes()
         if public:
-            check_public(name, data)
+            check_public(name, data, rules)
         manifest[name] = signature(data)
         if public:
             print(name, manifest[name][:12])
@@ -181,6 +186,7 @@ def build(root, a, public):
 
 
 def checked_files(root, key, public):
+    rules = policy(root) if public else None
     key = verify_id(key)
     if key.split("-")[0] != ("release" if public else "backup"):
         raise ValueError("归档类型不符。")
@@ -207,7 +213,7 @@ def checked_files(root, key, public):
             if public:
                 if name not in DISTRIBUTION and not name.startswith("skills/"):
                     raise ValueError("不属于允许分发的内容。")
-                check_public(name, data)
+                check_public(name, data, rules)
             elif not name.startswith(("workspace/", "data/")):
                 raise ValueError("未知恢复范围。")
             yield name, data
@@ -301,7 +307,11 @@ def restore(root, a, public):
             blob = git("hash-object", "-w", "--stdin", payload=data).strip().decode("ascii")
             git("update-index", "--add", "--cacheinfo", "100644", blob, name)
         git("commit", "-m", "Publish " + a.item)
-        git("push", "--", remote, "HEAD:refs/heads/" + branch)
+        oid = git("rev-parse", "HEAD").decode("ascii").strip()
+        ref = "refs/heads/" + branch
+        count = scan(target, policy(root), [(ref, oid)])
+        print("推送前隐私检查通过", count, "个对象")
+        git("push", "--", remote, oid + ":" + ref)
     audit(root, "sync" if public else "restore", item=a.item, target=str(target))
 
 

@@ -10,6 +10,11 @@ from pathlib import Path
 import re
 import sys
 
+# Windows can leave the script directory empty for very long absolute paths.
+# Load the workspace's own modules even when launched from a different project.
+if __name__ == "__main__" and os.name == "nt" and sys.path and not sys.path[0]:
+    sys.path[0] = str(Path(__file__).resolve().parent)
+
 from workspace_common import (
     PROJECT_DIRS, PROJECT_STATES, WORKFLOWS, atomic_text, linked, metadata, project_path, project_state,
     read_json, read_state, safe_child, state_label, state_reason, timestamp, validate_slug, workspace_lock,
@@ -288,7 +293,10 @@ def link_project(root, name, directory, replace, workflow):
     with workspace_lock(root):
         from workspace_connect import guard_rebind
         guard_rebind(root, name)
-        prepare_location(root, name, directory, replace=replace)
+        target = prepare_location(root, name, directory, replace=replace)
+        if replace:
+            from workspace_push import before_detach
+            before_detach(root, name, target)
         record = project_path(root, name)
         created = not safe_child(record, "project.json").is_file()
         if created:
@@ -320,6 +328,8 @@ def link_project(root, name, directory, replace, workflow):
     command = invocation(root, absolute=True)
     print(f"原项目目录　{location}\n工作区记录　{record}\n接续入口　{command} resume {record.name}")
     print(f"原项目的接续指引　{command} guide {record.name}")
+    from workspace_push import after_link
+    after_link(root, location)
 
 
 def show_location(command, project, cfg, location):
@@ -1264,7 +1274,7 @@ def parser(argv=None):
     new.add_argument("--goal",default="")
     new.add_argument("--workflow",choices=WORKFLOWS,help="analysis 用于数据分析，brief 用于资料整理，code 用于软件开发")
     new.add_argument("--example",action="store_true",help="使用自习室合成数据和分析方法")
-    link = sub.add_parser("link", help="按名字关联已有项目目录，只在工作区保存记录")
+    link = sub.add_parser("link", help="按名字关联已有目录，已开启推送保护时一并安装本机 Git 钩子")
     link.add_argument("project", help="工作区项目名，可沿用已有记录或新建")
     link.add_argument("directory", type=Path, help="原项目目录")
     link.add_argument("--workflow", choices=WORKFLOWS, help="指定项目工作流，软件开发可用 code")
@@ -1383,6 +1393,8 @@ def main(argv=None):
             with workspace_lock(root):
                 from workspace_connect import guard_rebind
                 guard_rebind(root, args.project)
+                from workspace_push import before_detach
+                before_detach(root, args.project)
                 old = unbind_location(root, args.project)
             print(f"已解除 {args.project} 的原目录关联　{old}" if old else f"{args.project} 尚无原目录关联。")
         elif args.action=="profile":

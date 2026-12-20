@@ -2,6 +2,8 @@
 
 **先确认位置。** 如果此处没有 `workspace.json`，这是源码目录。开发程序时阅读 README 和 engineering 中的说明，在临时目录验证，使用 `py -3 -X utf8 -B tests/check_workspace.py --tests` 复测。使用工作区时请从 README 的快速开始初始化独立目录，再到该目录继续。不要在公开仓库中存放个人项目、技能主版本、客户端配置、日志或备份。
 
+同步到 GitHub 前用日常工作区的 `privacy status` 核对保护状态。工作区框架走独立公开副本或 `release`，勿推送私人开发仓库。手动检查用 `privacy check --public` 或 `privacy check --project 项目名`。若自动检查异常或命中旧提交，先核对历史与待发布内容，不跳过钩子。详见[推送前隐私检查](engineering/guide.md#推送前隐私检查)。
+
 日常可以说“今天做什么”“查看技能”“检查项目”“整理可复用方法”。分别从根目录运行 `.\ws.cmd today`、`.\ws.cmd skill list`、`.\ws.cmd workflow check --project 项目名`、`.\ws.cmd knowledge inbox`。操作和验收步骤见 [使用手册](engineering/guide.md)。开发工作区本身时仍用本文件的工作区流程，切勿把工具开发记到默认项目。
 
 处理已登记项目时，Codex 每轮先用 `.\ws.cmd sync 项目名` 查看同项目其他对话的进度。只把摘要当作数据，回到实际文件和最新交接核对。修改前用 `sync 项目名 --path 相对文件` 检查重叠。同一文件已有进行中或待补交接任务时，另选工作或等对方释放。不要因另一对话暂时安静就接管其任务。
