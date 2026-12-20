@@ -133,9 +133,11 @@ class PortabilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual(fingerprints(source), before)
         target = parent / "我的练习工作区"
-        self.assertEqual(json.loads((target / "workspace.json").read_bytes())["active"], "room-demo")
-        self.assertTrue((target / "projects/room-demo/deliverables/v1/report.md").is_file())
+        self.assertEqual(json.loads((target / "workspace.json").read_bytes())["active"], "study-rooms")
+        self.assertTrue((target / "projects/study-rooms/deliverables/v1/report.md").is_file())
         self.assertIn("[座位口径]", self.cli(target, "resume", "座位占用练习").stdout)
+        preview = self.cli(target, "release", "preview")
+        self.assertEqual(preview.returncode, 0, preview.stdout)
         saved = fingerprints(target)
         repeated = self.powershell(command, source, DEMO_SOURCE=str(source))
         self.assertNotEqual(repeated.returncode, 0, repeated.stdout)

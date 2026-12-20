@@ -9,14 +9,16 @@
 需要 Python 3.11 或更高版本。以下示例使用 Windows PowerShell。仓库是程序源目录，首次使用请在旁边初始化自己的工作区，私人项目和操作记录会保存在源码目录之外。
 
 ```powershell
-git clone https://github.com/Motelume/personal-workspace.git
-Set-Location personal-workspace
+git clone https://github.com/Motelume/personal-workspace.git my-workspace-public
+Set-Location my-workspace-public
 .\ws.cmd init "..\my-workspace" --with-example
 Set-Location ..\my-workspace
 .\ws.cmd setup
-.\ws.cmd new room-demo --title "座位占用练习" --example
-.\ws.cmd resume room-demo
+.\ws.cmd new study-rooms --title "座位占用练习" --example
+.\ws.cmd resume study-rooms
 ```
+
+示例中的 `my-workspace-public` 是配套源码目录。可以在初始化后的工作区运行 `.\ws.cmd privacy check --public` 离线核验该仓库的提交历史。安装自动检查需另行确认预览并加 `--apply`。
 
 新建空白项目时，可以改用 `.\ws.cmd new notes --workflow brief --goal "整理读书笔记"`。自带示例只包含虚构数据。个人技能、账号配置和聊天记录不随仓库提供。其他系统可用 `python3 -X utf8 -B ws.py` 调用核心命令，平台集成以 Windows 为主要验证环境。
 
@@ -196,7 +198,7 @@ if (-not (Test-Path -LiteralPath '.\capabilities.json')) { Copy-Item -LiteralPat
 
 ## 从空目录做出第一份结果
 
-从含合成示例的分发目录打开 PowerShell，然后整段粘贴下面的命令。它会在分发目录旁新建“我的练习工作区”，并进入其中完成练习。如该目录已经存在，命令会停下。想另做一次练习时，把 `$fresh` 行的目录名改成新的名字。已有练习可从它自己的目录运行 `.\ws.cmd resume room-demo` 接续。
+从含合成示例的分发目录打开 PowerShell，然后整段粘贴下面的命令。它会在分发目录旁新建“我的练习工作区”，并进入其中完成练习。如该目录已经存在，命令会停下。想另做一次练习时，把 `$fresh` 行的目录名改成新的名字。已有练习可从它自己的目录运行 `.\ws.cmd resume study-rooms` 接续。
 
 ```powershell
 & {
@@ -206,23 +208,23 @@ if (-not (Test-Path -LiteralPath '.\capabilities.json')) { Copy-Item -LiteralPat
     .\ws.cmd init "$fresh" --with-example
     if ($LASTEXITCODE -ne 0) { throw '请先从含合成示例的完整分发目录完成初始化。' }
     Set-Location -LiteralPath $fresh -ErrorAction Stop
-    .\ws.cmd new room-demo --title "座位占用练习" --example
+    .\ws.cmd new study-rooms --title "座位占用练习" --example
     if ($LASTEXITCODE -ne 0) { throw '练习项目未创建，请查看上一步的提示。' }
-    .\ws.cmd doctor room-demo
+    .\ws.cmd doctor study-rooms
     if ($LASTEXITCODE -ne 0) { throw '请先处理项目自检的问题。' }
-    py -3 -X utf8 projects/room-demo/analysis.py --output-dir projects/room-demo/deliverables/v1
+    py -3 -X utf8 projects/study-rooms/analysis.py --output-dir projects/study-rooms/deliverables/v1
     if ($LASTEXITCODE -ne 0) { throw '分析未完成，请查看上一步的输出。' }
-    py -3 -X utf8 projects/room-demo/verify.py
+    py -3 -X utf8 projects/study-rooms/verify.py
     if ($LASTEXITCODE -ne 0) { throw '独立复算未通过，请先核对报告。' }
-    .\ws.cmd verify v1 --project room-demo
+    .\ws.cmd verify v1 --project study-rooms
     if ($LASTEXITCODE -ne 0) { throw '正式版本或依据未通过核验。' }
-    .\ws.cmd checkpoint --project room-demo --done "完成四天的自习室占用分析" --decision-key 座位口径 --decision "按实际可用座位数加权，临时停用座位从分母扣除" --checked "SQL 独立重算 16 组，报告给出 1104/1494 = 73.9%" --evidence deliverables/v1/report.md --next "比较每一天的下午与晚间占用，检查总体差异是否一致"
+    .\ws.cmd checkpoint --project study-rooms --done "完成四天的自习室占用分析" --decision-key 座位口径 --decision "按实际可用座位数加权，临时停用座位从分母扣除" --checked "SQL 独立重算 16 组，报告给出 1104/1494 = 73.9%" --evidence deliverables/v1/report.md --next "比较每一天的下午与晚间占用，检查总体差异是否一致"
     if ($LASTEXITCODE -ne 0) { throw '交接尚未保存，请查看上一步的提示。' }
-    .\ws.cmd resume room-demo
+    .\ws.cmd resume study-rooms
 }
 ```
 
-打开 `projects/room-demo/deliverables/v1/report.md` 可读结论。`verify.py` 用 SQLite 独立重算 16 组数值，工作区的 `verify` 校验交付清单里的文件指纹。
+打开 `projects/study-rooms/deliverables/v1/report.md` 可读结论。`verify.py` 用 SQLite 独立重算 16 组数值，工作区的 `verify` 校验交付清单里的文件指纹。
 
 ## 上次意外中断，或方法后来有了修改
 
