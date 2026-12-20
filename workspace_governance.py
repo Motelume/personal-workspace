@@ -21,7 +21,10 @@ PLANS = "records/scope.json"
 
 def configure(p, key):
     if key == "agent":
-        p.add_argument("op", choices="list roles show register lease request approve revoke validate delegate audit".split())
+        from workspace_team import OPS, configure as configure_team
+        configure_team(p)
+        p.add_argument("op", choices=["list", "roles", "show", "register", "lease", "request", "approve",
+                                      "revoke", "validate", "delegate", "audit", *OPS])
         p.add_argument("item", nargs="?", help="平台名或授权编号")
         p.add_argument("--session")
         p.add_argument("--role", default="lead")
@@ -64,8 +67,14 @@ def task_info(root, key):
 
 def allowed_path(project, folder, text, write=True):
     target = safe_child(folder, text)
-    if write and (target.relative_to(folder).parts[0].casefold() in
-                  {".git", ".codex", ".claude", ".env", ".local", "agents.md", "claude.md"} or
+    protected = {".git", ".codex", ".claude", ".env", ".local", "agents.md", "claude.md"}
+    if write:
+        here = target if target.is_dir() else target.parent
+        while here != folder:
+            if os.path.lexists(here / ".git"):
+                raise ValueError(f"目标属于另一个嵌套仓库，请单独核对项目：{text}")
+            here = here.parent
+    if write and (any(part.casefold() in protected for part in target.relative_to(folder).parts) or
                   (folder == project and not target.is_relative_to(project / "work")) or
                   (target.is_file() and target.stat().st_nlink != 1)):
         raise ValueError(f"不能用项目写权限修改此处：{text}")
@@ -109,6 +118,12 @@ def issue(root, a, table, platforms, policy):
     paths = [str(allowed_path(project, folder, p, permission == "write").relative_to(folder)) for p in a.path or ()]
     parent = None
     if a.op == "delegate":
+        from workspace_work import check_dialog_owner
+        from workspace_team import active_helpers
+        check_dialog_owner(task)
+        if task.get("team") or any(j.get("worker") == session for t in load(root, TASKS).values()
+                                   for j in active_helpers(t)):
+            raise ValueError("已有复核分工，不可混用手工委派。")
         owner, _, _ = valid(root, table, a.parent)
         if (owner["task"] != a.task or owner["role"] != "lead" or permission != "read" or a.role == "lead"
                 or owner["session"] == session):
@@ -125,6 +140,8 @@ def issue(root, a, table, platforms, policy):
                     valid(root, table, key)
                 except ValueError:
                     continue
+                if entry["session"] == session:
+                    raise ValueError("同一只读助手不能重复占用名额。")
                 count += 1
         if count >= 2:
             raise ValueError("同一任务最多两名只读助手。")
@@ -235,9 +252,11 @@ def preflight(folder):
     if not (folder / ".git").exists():
         print("非独立 Git 仓库，按文件指纹核对。")
         return
+    from workspace_resume import git_environment
     def git(*args):
-        result = subprocess.run(["git", "-c", "core.fsmonitor=false", "--no-optional-locks", "-C", folder, *args],
-                                capture_output=True, timeout=25)
+        result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
+                                 "--no-optional-locks", "-C", folder, *args],
+                                capture_output=True, timeout=25, env=git_environment(folder))
         if result.returncode:
             raise ValueError("Git 预检未通过，请检查仓库。")
         return result.stdout.decode("utf8", "replace").strip()
@@ -289,6 +308,8 @@ def check_edit(root, project, folder, client, session, targets):
     token = identity(session)
     grants = load(root, ACCESS)
     rows = load(root, TASKS)
+    from workspace_team import check_actor
+    check_actor(rows, project.name, token)
     if any(g["session"] == token and g["parent"] and g["project"] == project.name for g in grants.values()):
         raise ValueError("只读助手不能修改项目。")
     task = next((t for t in rows.values() if t["session"] == token and t["agent"] == client
@@ -297,6 +318,8 @@ def check_edit(root, project, folder, client, session, targets):
     relevant = [(k, g) for k, g in grants.items() if task and g["task"] == task["id"]
                 and g["session"] == token and g["client"] == client and not g["parent"]]
     for path in targets:
+        if task and task.get("team") and not any(path == folder/p for p in task["team"]["paths"]):
+            raise ValueError("编辑超出协作计划，请先核对并重新安排。")
         if not path.is_relative_to(folder):
             raise ValueError("编辑超出项目。")
         allowed_path(project, folder, str(path.relative_to(folder)))
@@ -316,6 +339,9 @@ def check_edit(root, project, folder, client, session, targets):
 
 
 def run(root, a):
+    from workspace_team import OPS, run as team_run
+    if a.action == "agent" and a.op in OPS:
+        return team_run(root, a)
     with workspace_lock(root):
         if a.action == "changes":
             return changes(root, a)

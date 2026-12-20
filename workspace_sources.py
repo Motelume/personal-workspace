@@ -270,6 +270,28 @@ def register_sources(project: Path, inputs: list[str], methods: list[str], *, re
     return result
 
 
+def review_basis(project, *, explicit=None):
+    """Bind conclusions to current named rules and actual registered inputs and methods."""
+    from workspace_delivery import verification_decisions
+    from workspace_runtime import file_digest, identity
+
+    root = project_root(project)
+    decisions = verification_decisions(root)
+    if decisions is None:
+        raise ValueError("当前约定无法核实，请核对 HANDOFF.md 后再复核。")
+    config, entries = config_and_entries(root)
+    _, replaced = input_scope(config)
+    evidence = {}
+    for role, name in entries.values():
+        if name not in replaced:
+            check_receipt_role(name, role)
+            path = local_path(root, existing_file(root, name))
+            evidence[path] = (role, name, file_digest(path))
+    if explicit is not None and {local_path(root, name) for name in explicit} != set(evidence):
+        raise ValueError("交付依据与复核范围不一致。请按实际依据登记并重新复核，或交付已复核的完整依据。")
+    return identity((sorted(decisions.items()), sorted(evidence.values())))
+
+
 def registered_sources(project: Path, *, raw=None) -> list[str]:
     """Return the full, currently available list only when explicitly requested."""
     root = project_root(project)

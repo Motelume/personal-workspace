@@ -10,7 +10,7 @@ import time
 from workspace_bootstrap import DISTRIBUTION
 from workspace_common import read_json, safe_child, timestamp, workspace_lock
 from workspace_governance import registry, roles
-from workspace_locations import read_locations
+from workspace_locations import check_entries, read_locations
 from workspace_runtime import (audit, data_file, dump, engine, file_digest, identity, load, new_id,
                                private_root, required, save, verify_id)
 from workspace_work import TASKS, TODOS, INBOX, OPEN, pending
@@ -50,37 +50,82 @@ def overview(root):
 
 
 def health(root, clients=False):
-    from workspace_connect import CLIENTS, directory
+    from workspace_connect import directory, linked_checkout, managed_files
     from workspace_skills import inventory
-    issues = []
+    issues = check_entries(root)
     for name in DISTRIBUTION:
         path = safe_child(root, name)
         if not path.is_file() or path.stat().st_nlink > 1:
             issues.append("缺少独立分发文件 " + name)
-    for name in ("records/tasks.json", "todos/items.json", "knowledge-inbox/items.json", "audit/grants.json"):
-        if not isinstance(load(root, name), dict):
-            issues.append("私人记录格式错误 " + name)
-    for key, val in overview(root).items():
-        print(key, val)
+    from workspace_runtime import RecordIssue, check_store
+    damaged = False
+    parents = set()
+    for name in (TASKS, TODOS, INBOX, "audit/grants.json", INDEX):
+        try:
+            parents.add(data_file(root, name).parent)
+            check_store(name, load(root, name), deep=True)
+        except RecordIssue as exc:
+            damaged = True
+            issues.append(str(exc))
+        except (OSError, ValueError, TypeError, KeyError):
+            damaged = True
+            issues.append(f"{name} 私人记录无法完整核对，保留原件，从已核验的备份副本检查。")
+    for folder in parents:
+        if any(folder.glob(".writing-*")):
+            issues.append(f"{folder.name} 存在写入暂存文件，请确认写入是否仍在进行。")
+    try:
+        slots = data_file(root, "cache/task-writes")
+        if any(f.lstat().st_size for f in slots.glob("*.tmp")):
+            issues.append("cache/task-writes 存在未完成写入。下一次同会话写入准备时隔离保留，勿直接覆盖任务账。")
+        saved = sum(1 for _ in data_file(root, "recovery").glob("interrupted-*.tmp"))
+        if saved:
+            print(f"recovery 中保留了 {saved} 份中断写入副本，未自动应用。")
+    except (ValueError, OSError):
+        issues.append("无法检查 cache/task-writes 或 recovery，请确认目录独立。")
+    if not damaged:
+        try:
+            for key, val in overview(root).items():
+                print(key, val)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            issues.append("工作区概览读取失败，请检查项目和角色配置。")
     for project in engine().project_ids(root):
-        state = load(root, f"backups/connections/{project}.json")
-        if not state:
-            continue
-        folder = directory(root, engine().existing_project(root, project))
-        if state.get("status") != "installed" or str(folder) != state.get("directory"):
-            issues.append("项目接入中断或已移动 " + project)
-        for client in state["clients"]:
-            for path in CLIENTS[client]:
-                file = safe_child(folder, path)
+        cursor = f"cache/dialogs-{project}.json"
+        try:
+            readers = load(root, cursor)
+            if not isinstance(readers, dict) or any(not isinstance(seen, dict) or
+                    not all(isinstance(s, str) for s in seen.values()) for seen in readers.values()):
+                raise ValueError()
+        except (OSError, ValueError):
+            issues.append(f"{cursor} 同步游标不可用，先查 sync {project}，任务原件独立保留。")
+        receipt = f"backups/connections/{project}.json"
+        try:
+            if not data_file(root, receipt).exists():
+                continue
+            state = load(root, receipt)
+            if (not isinstance(state, dict) or not isinstance(state.get("clients"), list)
+                    or not isinstance(state.get("files"), dict)):
+                raise ValueError()
+            folder = directory(root, engine().existing_project(root, project))
+            if state.get("status") != "installed" or str(folder) != state.get("directory"):
+                issues.append("项目接入中断或已移动 " + project)
+            codex_root = state.get("codex_root")
+            if "codex" in state["clients"] and not codex_root and linked_checkout(folder):
+                issues.append(f"{project} Codex 需要使用 Git 主检出目录的钩子。")
+            for path, (_, file) in managed_files(folder, state["clients"], codex_root).items():
                 if not file.is_file() or file_digest(file) != state["files"][path]["hash"]:
                     issues.append(f"{project} 接入配置变化 {path}")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            issues.append(f"{receipt} 无法核对接入配置，请检查登记位置和接入凭据。")
     if clients:
         for name in ("codex", "claude", "opencode", "hermes", "dsh"):
             print(name, shutil.which(name) or "未发现命令行入口")
         print("安装或配置存在不代表授权或实际执行成功。")
-        for row in inventory(root, Path.home(), load(root, INDEX)):
-            if "issue" in row:
-                issues.append(row["issue"])
+        try:
+            for row in inventory(root, Path.home(), load(root, INDEX)):
+                if "issue" in row:
+                    issues.append(row["issue"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            issues.append("无法盘点客户端技能，请先检查技能记录。")
     for issue in issues:
         print("待核对", issue)
     if issues:

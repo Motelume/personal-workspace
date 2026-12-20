@@ -37,7 +37,7 @@ def check_codex(exe, cwd, env):
                 hooks = reply["result"]["data"][0]["hooks"]
                 found = [(h.get("eventName"), h.get("trustStatus")) for h in hooks if h.get("source") == "project"]
                 print("Codex 项目钩子", found)
-                return len(found) >= 3
+                return {"sessionStart", "userPromptSubmit", "preToolUse", "stop"} <= {k for k, _ in found}
         return False
     finally:
         timer.cancel()

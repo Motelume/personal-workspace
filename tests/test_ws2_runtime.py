@@ -1,6 +1,7 @@
 """Real entrypoint, fresh installations and isolated host fixtures only."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -8,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from workspace_bootstrap import init_workspace
 from workspace_runtime import load
@@ -16,6 +18,10 @@ import ws
 
 class Sandbox(unittest.TestCase):
     def setUp(self):
+        # A fixture owns its synthetic dialogs, never the invoking developer's conversation.
+        thread = patch.dict(os.environ, CODEX_THREAD_ID="")
+        thread.start()
+        self.addCleanup(thread.stop)
         tmp = tempfile.TemporaryDirectory(prefix="ws2-")
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
@@ -28,8 +34,10 @@ class Sandbox(unittest.TestCase):
         self.data = self.base / "个人 空间-data"
 
     def cli(self, *args, stdin="", code=0, cwd=None):
+        env = dict(os.environ, USERPROFILE=str(self.home), HOME=str(self.home),
+                   CODEX_HOME=str(self.home / ".codex"), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
         out = subprocess.run([sys.executable, "-B", "-X", "utf8", self.root / "ws.py", *args],
-                             cwd=cwd or self.root, encoding="utf8", input=stdin,
+                             cwd=cwd or self.root, encoding="utf8", input=stdin, env=env,
                              capture_output=True, timeout=25)
         self.assertEqual(out.returncode, code, out.stderr + out.stdout)
         return out.stdout + out.stderr

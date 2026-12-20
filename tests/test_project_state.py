@@ -27,6 +27,12 @@ class ProjectStateTests(unittest.TestCase):
         self.a = self.root / "projects/A"
         self.b = self.root / "projects/B"
         self.z = self.root / "projects/Z"
+        # Old installations predate the structured status field.
+        for folder in (self.a, self.b, self.z):
+            path = folder / "project.json"
+            cfg = json.loads(path.read_bytes())
+            cfg.pop("project_state")
+            path.write_text(json.dumps(cfg), encoding="utf8")
 
     def cli(self, *args, code=0, cwd=None):
         out = io.StringIO()
@@ -47,7 +53,8 @@ class ProjectStateTests(unittest.TestCase):
         self.assertIn("A  春季读书会  [已完成]", all_projects)
         self.assertIn("* B  B  [已暂停　等待作者邮件]", all_projects)
         active = self.cli("list", "--next", "--state", "active")
-        self.assertIn("Z  本周报名", active)
+        self.assertNotIn("Z  本周报名", active)
+        self.assertIn("Z  本周报名", self.cli("list", "--state", "unregistered"))
         self.assertNotIn("等待作者邮件", active)
         self.assertNotIn("春季读书会", active)
         paused = self.cli("list", "--next", "--state", "paused")
@@ -68,7 +75,7 @@ class ProjectStateTests(unittest.TestCase):
         config = self.z / "project.json"
         old = config.read_bytes()
         self.assertNotIn("project_state", json.loads(old))
-        self.assertIn("Z　状态未登记，按进行中列出", self.cli("state", "Z"))
+        self.assertIn("Z　状态未登记", self.cli("state", "Z"))
         self.assertNotIn("项目状态", self.cli("resume", "Z"))
         self.assertEqual(config.read_bytes(), old)
         self.assertIn("Z　进行中", self.cli("state", "Z", "--set", "active"))
@@ -107,15 +114,18 @@ class ProjectStateTests(unittest.TestCase):
         for mode in ((), ("--next",)):
             with self.subTest(mode=mode):
                 output = self.cli("list", "--state", "active", *mode)
-                self.assertIn("A  春季读书会  [状态未登记，按进行中列出]", output)
+                self.assertNotIn("A  春季读书会", output)
+                legacy = self.cli("list", "--state", "unregistered", *mode)
+                self.assertIn("A  春季读书会  [状态未登记]", legacy)
                 self.assertIn("Z  本周报名  [进行中]", output)
                 if mode:
-                    self.assertIn("下一步　工作已暂停，等通知", output)
-        self.assertIn("A　状态未登记，按进行中列出", self.cli("state", "A"))
+                    self.assertIn("原定下一步　工作已暂停，等通知", legacy)
+        self.assertIn("A　状态未登记", self.cli("state", "A"))
         self.assertNotIn("春季读书会", self.cli("list", "--state", "paused"))
         self.assertEqual(originals, {p: p.read_bytes() for p in originals})
 
     def test_invalid_reason_is_atomic_and_bad_state_can_be_repaired_independently(self):
+        self.cli("state", "Z", "--set", "active")
         config = self.a / "project.json"
         original = config.read_bytes()
         self.cli("state", "A", "--reason", "等回复", code=2)

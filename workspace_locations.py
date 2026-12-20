@@ -132,6 +132,78 @@ def read_locations(root, state=None):
     return result
 
 
+def project_entry(root, path, state=None):
+    """Map only an explicitly registered Windows junction to its exact checkout.
+
+    Never resolve a target file here. Its remaining components must still pass
+    the usual directory or edit checks, including nested links and '..'.
+    """
+    if os.name != "nt":
+        return path
+    if state is None:
+        state = read_state(root, check_active=False)
+    entries = state.get("junctions", {})
+    if not isinstance(entries, dict):
+        raise ValueError("工作区的 junctions 应按项目名登记入口。")
+    for name, value in entries.items():
+        if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
+            raise ValueError("项目入口必须使用完整的绝对路径。")
+        entry = Path(value)
+        if not path.is_relative_to(entry):
+            continue
+        locations = read_locations(root, state)
+        directory = locations.get(name)
+        _separate_from_workspace(root, entry)
+        _check_spelling(entry)
+        _directory(entry.parent)
+        if not directory or any(entry.is_relative_to(p) or p.is_relative_to(entry) for p in locations.values()):
+            raise ValueError(f"项目入口和实际目录需各自独立：{entry}")
+        if (getattr(entry.lstat(), "st_reparse_tag", None) != stat.IO_REPARSE_TAG_MOUNT_POINT
+                or Path(os.readlink(entry).removeprefix("\\\\?\\")) != directory
+                or entry.resolve(strict=True) != _directory(directory)):
+            raise ValueError(f"项目入口已变化，请核对 {entry} 与 {directory}。")
+        return directory / path.relative_to(entry)
+    return path
+
+
+def check_entries(root, project=None):
+    """Inspect the configured route itself, even if health runs from the workspace."""
+    state = read_state(root, check_active=False)
+    locations = read_locations(root, state)
+    entries = state.get("junctions", {})
+    if not isinstance(entries, dict):
+        raise ValueError("项目入口 junctions 配置格式错误。")
+    problems = []
+    for name in sorted(set(entries) | set(locations)):
+        if project is not None and name != project:
+            continue
+        directory = locations.get(name)
+        if not directory:
+            problems.append(f"{name} 项目入口缺少对应的实际目录登记")
+            continue
+        issue = location_issue(directory)
+        if issue:
+            problems.append(f"{name} 实际目录不可用，核对位置和项目入口：{issue}")
+            continue
+        if name not in entries:
+            continue
+        try:
+            entry = Path(entries[name])
+            if os.name != "nt" or project_entry(root, entry, state) != directory:
+                raise ValueError("未指向登记的实际目录")
+        except (ValueError, TypeError, OSError, RuntimeError) as exc:
+            problems.append(f"{name} 项目入口异常 {entries[name]}，应指向 {directory}。{exc}")
+    return problems
+
+
+def _forget_entry(state, name):
+    entries = state.get("junctions")
+    if isinstance(entries, dict) and name in entries:
+        del entries[name]
+        if not entries:
+            del state["junctions"]
+
+
 def location_owner(root, here, *, locations=None):
     """Look up the enclosing association, checking only the matching path."""
     candidate = Path(os.path.abspath(here))
@@ -185,6 +257,7 @@ def bind_location(root, name, directory, *, replace=False):
     key = _registered_name(rows, name)
     if key == name and rows.get(key) == str(canonical):
         return canonical
+    _forget_entry(state, key)
     rows.pop(key, None)
     rows[name] = str(canonical)
     _save(path, original, state)
@@ -200,6 +273,7 @@ def unbind_location(root, name):
     if name not in locations:
         return None
     del state["locations"][name]
+    _forget_entry(state, name)
     if not state["locations"]:
         del state["locations"]
     _save(path, original, state)

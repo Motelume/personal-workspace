@@ -8,6 +8,32 @@ from workspace_runtime import load, save
 
 
 class Operations(Sandbox):
+    def test_restored_receipts_are_inert_and_survive_another_backup(self):
+        repo = self.base/"external"
+        repo.mkdir()
+        (repo/"AGENTS.md").write_text("PREVIOUS_INSTRUCTIONS", encoding="utf8")
+        self.cli("link", "remote", repo, "--workflow", "code")
+        self.cli("connect", "remote", "--client", "codex", "--apply", "--skip-sessions")
+        receipt = (self.data/"backups/connections/remote.json").read_bytes()
+        (self.root/"tests").mkdir()
+        (self.root/"tests/test_portable.py").write_text("pass", encoding="utf8")
+        (self.root/"tests/private.txt").write_text("exclude", encoding="utf8")
+        old = self.root
+        for dest in (self.base/"first", self.base/"second"):
+            log = self.cli("maintenance", "backup", "--apply", cwd=old)
+            key = re.search("backup-[a-f0-9]{12}", log)[0]
+            self.cli("maintenance", "restore", key, "--dest", dest, "--apply", cwd=old)
+            data = dest.with_name(dest.name+"-data")
+            self.assertFalse((data/"backups/connections/remote.json").exists())
+            self.assertNotIn("locations", json.loads((dest/"workspace.json").read_bytes()))
+            saved, = (data/"recovery/connections").glob("remote-*.json")
+            self.assertEqual(receipt, saved.read_bytes())
+            links, = (data/"recovery").glob("locations-*.json")
+            self.assertEqual(str(repo), json.loads(links.read_bytes())["locations"]["remote"])
+            self.assertEqual("pass", (dest/"tests/test_portable.py").read_text())
+            self.assertFalse((dest/"tests/private.txt").exists())
+            old = dest
+
     def test_delegation(self):
         task = self.cli("records", "start", "验收代码").split()[0]
         def agent(op, name, *args, **kw):

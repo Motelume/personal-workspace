@@ -124,7 +124,7 @@ def one_line(text, limit=150, *, markdown=True):
     return text
 
 
-def handoff_fields(checkpoint, *, markdown=True):
+def handoff_fields(checkpoint, *, markdown=True, limit=150):
     fields = {}
     section = None
     for raw in checkpoint.prose():
@@ -137,10 +137,10 @@ def handoff_fields(checkpoint, *, markdown=True):
         label = SUMMARY_FIELD.match(line)
         if label:
             key = "next" if label[1] == "下一步" else "done"
-            fields[key] = one_line(label[2], markdown=markdown)
+            fields[key] = one_line(label[2], limit=limit, markdown=markdown)
             section = None
         elif section:
-            fields.setdefault(section, one_line(line, markdown=markdown))
+            fields.setdefault(section, one_line(line, limit=limit, markdown=markdown))
             section = None
     return fields
 

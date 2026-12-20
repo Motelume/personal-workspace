@@ -28,7 +28,7 @@ from workspace_sources import handoff_material_note, material_context
 from workspace_catalog import add_catalog_commands, manage_catalog
 from workspace_locations import (
     bind_location, link_instruction, location_issue, location_owner, migration_routes, prepare_location, read_locations,
-    repo_evidence_file, repo_evidence_name, repo_evidence_paths, unbind_location,
+    project_entry, repo_evidence_file, repo_evidence_name, repo_evidence_paths, unbind_location,
 )
 
 ENGINE = Path(__file__).resolve().parent
@@ -53,7 +53,17 @@ def checked_root(value):
 def command_root(explicit):
     if explicit is not None:
         return checked_root(explicit)
-    here = checked_root(Path.cwd())
+    try:
+        here = checked_root(Path.cwd())
+    except ValueError:
+        # A project shortcut is not itself a workspace or a search root.
+        if not (ENGINE / "workspace.json").is_file():
+            raise
+        actual = project_entry(ENGINE, Path.cwd())
+        if actual == Path.cwd():
+            raise
+        checked_root(actual)
+        return ENGINE
     found = None
     for directory in reversed((here, *here.parents)):
         if found is not None:
@@ -127,8 +137,15 @@ def cwd_route(root, here, state=None):
         parts = here.relative_to(projects).parts
         if parts:
             return parts[0], "project", None
+    if state is None:
+        state = read_state(root, check_active=False)
+    here = project_entry(root, here, state)
     locations = read_locations(root, state)
     name = location_owner(root, here, locations=locations)
+    if name:
+        from workspace_connect import other_checkout
+        if other_checkout(locations[name], here):
+            raise ValueError("当前目录属于另一个嵌套仓库。请回到已登记目录或明确指定项目。")
     return (name, "external", locations[name]) if name else (None, "default", None)
 
 
@@ -237,7 +254,8 @@ def set_active(root, name):
         atomic_text(path,json.dumps(state,ensure_ascii=False,indent=2)+"\n",expected_bytes=original)
 
 
-UNREGISTERED_STATE = "状态未登记，按进行中列出"
+UNREGISTERED_STATE = "状态未登记"
+LIST_STATES = {**PROJECT_STATES, "unregistered": UNREGISTERED_STATE}
 
 
 def set_project_state(project, status, reason):
@@ -569,6 +587,9 @@ def publish_project(root, selection, args):
     def checked_context():
         with workspace_lock(root):
             check_write_selection(root, selection)
+            from workspace_team import publication_guard
+            publication_guard(root, selection.project, getattr(args, "record", None), args.file or [],
+                              explicit=None if args.registered else args.source)
             yield
 
     project = selection.project
@@ -723,7 +744,7 @@ def verify_project(root, project, args):
 
         if args.version or args.history or args.method_copy:
             raise ValueError("verify --handoff 单独核对最新交接的依据。核验成果版本时请使用 verify 版本名 或 verify --history。")
-        report, code = verify_latest(root, project)
+        report, code, args.verified_receipt = verify_latest(root, project)
         print(report)
         return code
     if args.history:
@@ -777,7 +798,8 @@ def list_projects(root, *, show_next, state_filter=None, find=None):
         status, reason, issue = project_state(cfg) if cfg is not None else (None, "", None)
         if issue:
             project_issues.append(issue)
-        if state_filter and status != state_filter:
+        unregistered = bool(cfg and "project_state" not in cfg)
+        if state_filter and ("unregistered" if unregistered else status) != state_filter:
             issues.extend(f"{slug}  {problem}" for problem in project_issues)
             continue
         shown += 1
@@ -787,7 +809,7 @@ def list_projects(root, *, show_next, state_filter=None, find=None):
             marker = "  [项目状态待核对]"
         elif status and "project_state" in cfg:
             marker = "  [" + state_label(status, reason) + "]"
-        elif state_filter == "active" and status == "active":
+        elif unregistered:
             marker = "  [" + UNREGISTERED_STATE + "]"
         print(("* " if slug == active else "  ") + slug + "  " + title + marker + location)
         if show_next and project is not None:
@@ -799,7 +821,11 @@ def list_projects(root, *, show_next, state_filter=None, find=None):
                 if fields.get("goal"):
                     print("    目标　" + fields["goal"])
                 print("    上次进展　" + fields["done"])
-                next_label = "原定下一步" if status in ("paused", "done") else "下一步"
+                from workspace_resume import condition
+                caution = condition(fields.get("next", ""))
+                if caution:
+                    print("    交接提示　" + caution)
+                next_label = "原定下一步" if unregistered or caution or status in ("paused", "done") else "下一步"
                 print("    " + next_label + "　" + fields["next"])
                 if fields.get("decisions"):
                     print("\n".join("    " + line for line in fields["decisions"].splitlines()))
@@ -821,10 +847,10 @@ def list_projects(root, *, show_next, state_filter=None, find=None):
         if show_next and project is not None:
             print(f"    接续　{command} resume {slug}")
     if query and ids and not shown:
-        selected_state = f"且状态为「{PROJECT_STATES[state_filter]}」" if state_filter else ""
+        selected_state = f"且状态为「{LIST_STATES[state_filter]}」" if state_filter else ""
         print(f"没有在目录名或可读标题中匹配「{find}」{selected_state}的项目。")
     elif state_filter and ids and not shown:
-        print(f"没有可确认为「{PROJECT_STATES[state_filter]}」的项目。")
+        print(f"没有可确认为「{LIST_STATES[state_filter]}」的项目。")
     if issues:
         raise ValueError("\n".join(issues))
 
@@ -886,10 +912,18 @@ def resume(root, project, *, requested=None, checked_here=False):
         print("项目状态待核对　" + state_issue)
     elif status and "project_state" in cfg:
         print("项目状态　" + state_label(status, reason))
+    if cfg is not None and (location is not None or available):
+        print(f"现场核验与优先动作　{command} resume {project.name} --smart")
     if location_error:
         print("待处理  " + location_error)
     if requested is not None and not checked_here and cfg is not None:
         show_resume_route(root, project, location_error, command)
+    try:
+        from workspace_work import pending
+        if pending(root, project.name):
+            print("请先核对未完成记录和文件差异，避免重复执行上次交接中的下一步。")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f"私人进度未核验，请用 health 检查。{exc}")
     if incomplete:
         print("\n只读预览　以下内容来自这个目录里仍可读取的记录。")
         print("\n".join(incomplete))
@@ -959,11 +993,6 @@ def resume(root, project, *, requested=None, checked_here=False):
     else:
         if profile:
             print("\n项目能力配置\n" + profile)
-    try:
-        from workspace_work import pending
-        pending(root, project.name)
-    except (OSError, ValueError, TypeError, KeyError) as exc:
-        print(f"私人进度未核验，请用 health 检查。{exc}")
     return 2 if goal_issue or note_refused or location_error or state_issue else 0
 
 
@@ -1032,14 +1061,35 @@ def checkpoint(project, args, *, location):
     if not args.repeat:
         match = saved_checkpoint(previous, request_id)
         if match:
+            from workspace_decisions import matching_stamp
+            extra = ""
+            if getattr(args, "record", None) and matching_stamp(match)[2] not in args.receipts:
+                extra = (f" 本任务未同步此交接或旧记录缺少凭据。请先核对 records show {args.record}，"
+                         "仅在仍需补记时按最新事实使用 records progress。")
             return False, (f"相同交接已保存于 {match.date}，见 {path} 第 {match.start_line} 行。"
-                           "后续进展保留。若是内容完全相同的一次新观察，可添加 --repeat。")
+                           "后续进展保留。若是内容完全相同的一次新观察，可添加 --repeat。" + extra)
+    changed_key = args.decision_key or args.retire_decision
+    if changed_key and hasattr(args, "prior_decisions"):
+        from workspace_work import decision_versions
+        from workspace_decisions import normalized_key
+        key = normalized_key(changed_key)
+        now = decision_versions(previous)
+        prior = args.prior_decisions
+        if prior is None or now is None or prior.get(key) != now.get(key):
+            raise ValueError(f"约定 [{key}] 已在其他交接中变化或尚未核实。先查 decisions {project.name}，"
+                             f"核实后用 records progress {args.record} --text 核对结果 --next 下一步 更新进度。")
     evidence=[]
     for entry in args.evidence:
         source=safe_child(project,entry)
         if not source.is_file():raise ValueError(f"依据不存在：{entry}。先保存文件，或更正相对路径。")
         evidence.append(source.relative_to(project).as_posix())
     reference_fields = []
+    if location:
+        from workspace_decisions import GIT_FIELD
+        from workspace_resume import git_info, git_marker
+        git = git_info(location)
+        if git:
+            reference_fields.append(GIT_FIELD + inline_json(git_marker(git)))
     repo_files = []
     if args.repo_evidence:
         repo_files = repo_evidence_paths(location, args.repo_evidence)
@@ -1068,7 +1118,10 @@ def checkpoint(project, args, *, location):
         separator = ("" if previous.endswith(("\r", "\n")) else newline) + fence + newline * 2
     elif previous.lstrip("\ufeff") and not previous.endswith(newline * 2):
         separator = newline if previous.endswith(("\r", "\n")) else newline * 2
-    addition = re.sub(r"\r\n|[\r\n]", newline, stamped_checkpoint(parts, request_id)) + newline
+    from workspace_decisions import CHECKPOINT_STAMP
+    stamped = stamped_checkpoint(parts, request_id)
+    args.receipt = CHECKPOINT_STAMP.fullmatch(stamped.split("\n", 2)[1])[2]
+    addition = re.sub(r"\r\n|[\r\n]", newline, stamped) + newline
     atomic_text(path, previous + separator + addition, expected_bytes=original)
     return True, f"交接已保存到 {path}"
 
@@ -1200,7 +1253,8 @@ def parser(argv=None):
     p.add_argument("--root",type=Path,help="显式指定工作区根目录。默认从当前位置识别，空间外使用启动器所在位置。")
     sub=p.add_subparsers(dest="action",required=True)
     from workspace_runtime import register
-    register(sub, sys.argv[1:] if argv is None else argv)
+    if register(sub, sys.argv[1:] if argv is None else argv) == "hook":
+        return p
     init=sub.add_parser("init",help="初始化一个独立工作区")
     init.add_argument("directory",type=Path)
     init.add_argument("--with-example",action="store_true",help="随附已校验的合成分析示例")
@@ -1225,7 +1279,7 @@ def parser(argv=None):
     log.add_argument("--limit", type=int, default=5, help="最多显示的交接条数，默认 5")
     projects = sub.add_parser("list", help="列出项目")
     projects.add_argument("--next", action="store_true", dest="show_next", help="同时查看每个项目的进展、下一步和接续命令")
-    projects.add_argument("--state", choices=PROJECT_STATES, help="只列出进行中、已暂停或已完成的项目。")
+    projects.add_argument("--state", choices=LIST_STATES, help="按已登记状态或 unregistered 未登记筛选。")
     projects.add_argument("--find", metavar="字词", help="按目录名或显示标题查找字面片段，忽略大小写。")
     state = sub.add_parser("state", help="查看或设置项目的进度状态。工作区默认项目由 use 选择。")
     state.add_argument("project", nargs="?", help="目录名或完整标题，省略时沿用当前项目。")
@@ -1254,6 +1308,8 @@ def parser(argv=None):
     resume_cmd = sub.add_parser("resume", help="读取目标、交接和最新成果")
     resume_cmd.add_argument("project", nargs="?")
     resume_cmd.add_argument("--here", action="store_true", help="核对当前目录与项目匹配后才读取交接")
+    resume_cmd.add_argument("--smart", action="store_true", help="核验交接和正式成果，结合对话与 Git 给出下一步")
+    resume_cmd.add_argument("--json", action="store_true", help="输出智能接续的结构化结果，隐含 --smart")
     sub.add_parser("decisions", help="查看有效约定及有日期的决定历史").add_argument("project", nargs="?")
     check = sub.add_parser("doctor", help="检查项目结构和依据，可与旧工作区比较项目位置")
     check.add_argument("project", nargs="?")
@@ -1313,6 +1369,8 @@ def main(argv=None):
             from workspace_bootstrap import init_workspace
             print("工作区就绪　"+init_workspace(ENGINE,args.directory,args.with_example))
             return 0
+        if args.action == "hook":
+            return args.extension(None, args) or 0
         root=command_root(args.root)
         read_state(root, check_active=False)
         if hasattr(args, "extension"):
@@ -1382,10 +1440,15 @@ def main(argv=None):
             print(f"当前项目　{project.name}（{project}）")
         elif args.action=="resume":
             project = routed_project(root, args.project, require_here=args.here)
+            if args.smart or args.json:
+                from workspace_resume import collect, render
+                data = collect(root, project)
+                print(json.dumps(data, ensure_ascii=False) if args.json else render(data))
+                return 0
             return resume(root, project, requested=args.project, checked_here=args.here)
         else:
             if args.action in ("import", "register", "checkpoint", "publish"):
-                selection = write_selection(root, args.project, repo_evidence=bool(getattr(args, "repo_evidence", ())))
+                selection = write_selection(root, args.project, repo_evidence=args.action == "checkpoint")
                 project = selection.project
             elif args.action == "verify" and args.history:
                 project = routed_project(root, args.project)
@@ -1393,6 +1456,9 @@ def main(argv=None):
                 project = selected(root, args.project)
             if args.root is not None and args.action in ("import","register","verify","decisions"):
                 print(f"项目位置　{project}")
+            if args.action in ("import", "register", "checkpoint", "publish") and not args.record:
+                from workspace_work import current_record
+                args.record = current_record(root, project)
             if getattr(args, "record", None):
                 from workspace_work import match_record
                 if not match_record(root, project, args.record):
@@ -1434,20 +1500,30 @@ def main(argv=None):
                 if "replacement" in result:
                     print(result["replacement"])
             elif args.action=="checkpoint":
-                with workspace_lock(root):
+                from workspace_work import checkpoint_task, project_mark, notify_progress
+                with workspace_lock(root, wait=2):
                     check_write_selection(root, selection)
+                    checkpoint_task(root, project, args)
                     active = read_state(root, check_active=False).get("active")
                     written, notice = checkpoint(project, args, location=selection.directory)
+                    if written and args.record:
+                        args.checkpoint_mark = project_mark(project)
                     if written and active == project.name:
                         update_after_save(root)
+                    if written:
+                        # Another checkpoint must not slip between the note and its
+                        # task receipt. Both files still have independent crash recovery.
+                        notify_progress(root, project, args.action, args, lock_held=True)
                 report_saved(notice)
+                return 0
             elif args.action=="publish":
                 publish_project(root, selection, args)
             elif args.action=="verify":
                 result = verify_project(root, project, args)
                 if result:
                     return result
-            if args.action in ("checkpoint", "publish", "import", "register", "verify"):
+            if args.action in ("publish", "import", "register") or (
+                    args.action == "verify" and getattr(args, "record", None)):
                 from workspace_work import notify_progress
                 notify_progress(root, project, args.action, args)
         return 0

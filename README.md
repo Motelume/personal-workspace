@@ -22,13 +22,25 @@ Set-Location ..\my-workspace
 
 设计参考了 [Frame-for-AI-workspace](https://github.com/AnieerLhayK/Frame-for-AI-workspace)。本项目采用本地文件、Python 标准库和独立的项目接入配置，具体差异见下方功能对照。
 
-**2.0 使用入口**　[从接入项目到第二天接续](engineering/guide.md) · [功能覆盖与验证边界](engineering/coverage.md)
+**使用入口**　[从接入项目到第二天接续](engineering/guide.md) · [功能覆盖与验证边界](engineering/coverage.md)
 
-在初始化后的个人目录，用 `.\ws.cmd summary` 看总览，`.\ws.cmd today` 看今天可以推进的工作，`.\ws.cmd skill list` 查技能，`.\ws.cmd health --clients` 查看配置异常。新增的私人记录放在工作区旁同名加 `-data` 的独立目录。迁移时请使用 `maintenance backup`，同时保留外部项目原件及本机独有资料。
+在初始化后的个人目录运行 `.\ws.cmd setup`。用 `.\ws.cmd summary` 看总览，`.\ws.cmd today` 看今天可以推进的工作，`.\ws.cmd skill list` 查技能，`.\ws.cmd skill scan` 看入口变化，`.\ws.cmd skill similar` 查重，`.\ws.cmd skill group` 看技能组合，`.\ws.cmd health --clients` 查看配置异常。新增的私人记录放在工作区旁同名加 `-data` 的独立目录。迁移时请使用 `maintenance backup`，同时保留外部项目原件及本机独有资料。
 
 在本工作区的项目目录打开新对话，说 **“继续这个项目”**。AI 会找到该项目的目标、有效决定、上次交接和正式成果。在工作区根目录开对话时，说 **“继续＋项目名”** 可以点名接续。只说“继续这个项目”会选中工作区的默认项目。
 
+要亲自查看本轮最先该做什么，在工作区运行 `.\ws.cmd resume 我的课题 --smart`。它会核对未收尾任务、Git 现场、交接指纹和成果凭据，并指出当前适用的动作。普通 `resume` 保留完整说明和逐项核验入口。详见[智能接续](engineering/guide.md#智能接续)。
+
 已有源码或文稿可以留在原目录。首次用 `link` 登记目录，选择 `connect` 预览项目自动接入，或使用 `guide` 仅放置文字指引。核心流程只需要本地 Python 3.11 或以上版本。[接入已有项目](#接续已经存在的本机项目)
+
+## 在多个 Codex 对话之间接续
+
+在初始化后的工作区用 `.\ws.cmd connect 项目名 --client codex` 预览接入内容。确认目录和变更后再加 `--apply`，按客户端提示核实并信任项目钩子。在项目目录打开新对话，说“继续这个项目”。
+
+- 启动时核对项目、Git 分支、有效约定、未结任务和交付凭据。材料或分支有变化时先复核旧计划。
+- 同项目的其他对话会在下一次事件收到进展。多个会话准备修改同一路径时，先用 `sync 项目名 --path 相对路径` 检查冲突。Shell 命令的写入范围需要主动声明。
+- 工作区按任务推荐技能和只读复核角色。经验先进入私人候选清单，只有经确认的内容才能参与后续接续。项目间共享前需单独确认并脱敏。
+
+程序更新后，已有工作区请先备份并按下文迁移。不要将使用中的工作区目录合并进公开源码仓库。
 
 ## 每天怎么用
 
@@ -47,6 +59,9 @@ Set-Location ..\my-workspace
 | --- | --- |
 | 开始自己的项目 | `.\ws.cmd new 我的课题 --workflow analysis --goal "交付一份可复核的分析报告"`。资料整理用 `brief`，软件开发用 `code`。 |
 | 接入已经存在的项目 | `.\ws.cmd link 记账工具 "D:\代码\记账工具" --workflow code`。把示例路径换成项目现在所在的目录。 |
+| 同一项目开了多个 Codex 对话 | `.\ws.cmd sync 记账工具` 查看进度与文件分工。已接入并信任钩子时，下一轮会自动收到同项目更新。[配置和冲突处理](engineering/guide.md#同一项目的多个-codex-对话) |
+| 决定是否需要助手 | `.\ws.cmd agent plan "复核代码并检查测试" --project 记账工具` 预览分工。简单任务由主会话完成。复杂任务最多两名助手只读复核，主会话独立验收。[协作步骤](engineering/guide.md#按任务安排复核) |
+| 复用经验 | `.\ws.cmd knowledge inbox --project 记账工具` 看私人候选。用户确认后可限本项目使用，或另写脱敏版本跨项目使用。`.\ws.cmd knowledge recall --project 记账工具` 只显示当前适用的记忆。[审核与停用](engineering/guide.md#审核与使用记忆) |
 | 收资料 | `.\ws.cmd import "D:\下载\记录.csv" --as "11月19日/记录.csv"` 会复制到本项目的 `materials/` 并登记。把源路径换成自己的文件。重名且字节相同会复用，内容不同会提示另选日期或名称。草稿和程序放 `work/`，项目判断规则放 `TASK.md`。 |
 | 登记依据 | `.\ws.cmd register --input materials/本周记录.csv --method work/分析.py`。命令只登记已存在的文件；`--input` 与 `--method` 均可重复。 |
 | 暂停 | `.\ws.cmd checkpoint --project 我的课题 --done "完成了什么" --checked "做了哪些核对" --evidence work/结果.md --decision "理由" --next "下一条具体动作"`。把「我的课题」换成项目目录名。依据可以重复指定。尚未验证时写明原因。 |
@@ -56,7 +71,7 @@ Set-Location ..\my-workspace
 | 交付 | 新版本放在 `deliverables/版本/`。原件和既有版本均保留。下面给出了两种选取依据的方式。 |
 | 核验 | `.\ws.cmd doctor` 检查结构和必需输入，`.\ws.cmd verify` 核对最近一个版本的文件、材料与方法指纹。 |
 
-项目多时，`.\ws.cmd list --next --state active` 列出明确进行中和状态尚未登记的项目。后者会标为“状态未登记，按进行中列出”，原交接中写下的等待条件仍可查看。用 `.\ws.cmd state 项目名 --set active` 可以正式确认该项正在进行。列表中的星号标记工作区根目录的默认项目。暂停项目仍可查看交接和核验成果，`.\ws.cmd state 项目名` 可单独查看状态和等待原因。
+项目多时，`.\ws.cmd today` 会区分可推进、需核对、等待或暂停、状态未登记及已完成的项目。`.\ws.cmd list --next --state active` 只列明确进行中的项目。用 `.\ws.cmd list --next --state unregistered` 单独查看尚未登记状态的旧项目。用 `.\ws.cmd state 项目名 --set active` 可以正式确认该项正在进行。列表中的星号标记工作区根目录的默认项目。暂停项目仍可查看交接和核验成果，`.\ws.cmd state 项目名` 可单独查看状态和等待原因。
 
 只记得名字里有“校样”时，用 `.\ws.cmd list --find 校样 --state active --next`。它在项目目录名和显示标题里查找这几个字，列出每个匹配项目的接续命令。
 

@@ -52,11 +52,11 @@ class WriteRoutingTests(unittest.TestCase):
         after_change = {}
 
         @contextlib.contextmanager
-        def interleave(root):
+        def interleave(root, **options):
             with patch.object(module, "workspace_lock", original):
                 change()
                 after_change.update(self.data())
-            with original(root):
+            with original(root, **options):
                 yield
 
         with patch.object(module, "workspace_lock", interleave):

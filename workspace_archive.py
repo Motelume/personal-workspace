@@ -10,7 +10,7 @@ import zipfile
 from workspace_bootstrap import DISTRIBUTION, checked_root
 from workspace_common import decode_json, read_json, safe_child, timestamp, validate_slug, workspace_lock
 from workspace_runtime import (audit, data_file, dump, file_digest, load, new_id, private_root, required, save,
-                               verify_id)
+                               verify_id, identity, check_store)
 from workspace_skills import files, digest, INDEX
 
 
@@ -73,21 +73,40 @@ def public_files(root, names):
 def private_files(root):
     # Local machine state, hook backups and audit files stay private. Never
     # recursively follow an external repository or arbitrary root-level files.
-    for name in (*DISTRIBUTION, "STATUS.md", "workspace.json", "capabilities.json", "demo-manifest.json"):
+    for name in (*DISTRIBUTION, "STATUS.md", "workspace.json", "capabilities.json", "demo-manifest.json",
+                 "acceptance.md", "reference-notes.md", "开发交接.md"):
         path = safe_child(root, name)
         if path.is_file():
             yield "workspace/" + name, path
+    tests = safe_child(root, "tests")
+    if tests.is_dir():
+        for path in sorted(tests.glob("*.py")):
+            if path.name.startswith(("test_", "probe_", "check_")):
+                yield "workspace/tests/" + path.name, safe_child(tests, path.name)
     for name in ("projects", "knowledge", "skills", "examples"):
         base = safe_child(root, name)
         if base.is_dir():
             for rel, path in files(base):
                 yield f"workspace/{name}/{rel}", path
     base = private_root(root)
-    for name in ("records", "sessions", "todos", "knowledge-inbox", "audit", "backups/skills"):
+    for name in ("records", "sessions", "todos", "knowledge-inbox", "audit", "backups/skills", "recovery"):
         folder = safe_child(base, name)
         if folder.is_dir():
             for rel, path in files(folder):
                 yield f"data/{name}/{rel}", path
+    # Preserve the original client configuration for rollback, never as an active
+    # connection receipt. A restored station cannot take ownership of the old hooks.
+    receipts = safe_child(base, "backups/connections")
+    if receipts.is_dir():
+        for rel, path in files(receipts):
+            if rel.endswith(".json") and "/" not in rel:
+                raw = path.read_bytes()
+                yield f"data/recovery/connections/{path.stem}-{signature(raw)[:16]}.json", raw
+    state = read_json(safe_child(root, "workspace.json"))
+    links = {key: state[key] for key in ("locations", "junctions") if state.get(key)}
+    if links:
+        raw = dump(links).encode()
+        yield f"data/recovery/locations-{signature(raw)[:16]}.json", raw
 
 
 def restore_original_instructions(root, sources):
@@ -110,10 +129,18 @@ def restore_original_instructions(root, sources):
                 sources[key] = base64.b64decode(rec["old"], validate=True)
 
 
+def required_backup(files, names):
+    missing = [name for name in names if "workspace/" + name not in files]
+    if missing:
+        raise ValueError("缺少恢复所需的工作区文件 " + "、".join(missing[:6]) + "，请先核对原件。")
+
+
 def build(root, a, public):
     key = new_id("release" if public else "backup")
     sources = dict(public_files(root, a.skill) if public else private_files(root))
     if not public:
+        requirements = [*DISTRIBUTION, "workspace.json"]
+        required_backup(sources, requirements)
         restore_original_instructions(root, sources)
     manifest = {}
     for name, path in sources.items():
@@ -139,6 +166,15 @@ def build(root, a, public):
                 raise ValueError("文件在备份期间变化，未登记该归档：" + name)
             dest.writestr(name, data)
     record = dict(files=manifest, time=timestamp(), sha256=file_digest(path), public=public)
+    if not public:
+        # No raw directory names in the portable task mapping. An external
+        # location can never be silently turned into an internal work folder.
+        from workspace_locations import read_locations
+        external = read_locations(root)
+        internal = {p.name: identity(str(p)) for p in safe_child(root, "projects").iterdir()
+                    if p.is_dir() and p.name not in external and "workspace/projects/" + p.name + "/project.json" in manifest}
+        record.update(required=requirements, internal=internal,
+                      external={k: identity(str(v)) for k, v in external.items()})
     save(safe_child(directory, key + ".json"), record)
     audit(root, "release.build" if public else "backup", item=key, count=len(manifest))
     print(key, path, record["sha256"])
@@ -153,6 +189,12 @@ def checked_files(root, key, public):
     path = data_file(root, name + ".zip")
     if not record or record.get("public") is not public or record["sha256"] != file_digest(path):
         raise ValueError("归档来源或指纹不符。")
+    if not public:
+        required_backup(record["files"], ("ws.py", "ws.cmd", "workspace.json"))
+        if "required" in record:
+            required_backup(record["files"], record["required"])
+        else:
+            print("旧备份未记录完整的运行文件清单，恢复后请核对 health。")
     with zipfile.ZipFile(path) as archive:
         if sorted(archive.namelist()) != sorted(record["files"]):
             raise ValueError("清单与实际内容不符。")
@@ -171,6 +213,33 @@ def checked_files(root, key, public):
             yield name, data
 
 
+def restore_tasks(target, raw, receipt):
+    """Rebind known internal work only. Old process identity and verification are not live."""
+    from workspace_work import TASKS, OPEN, record
+    from workspace_common import project_path
+    tasks = decode_json(raw)
+    check_store(TASKS, tasks, deep=True)
+    for task in tasks.values():
+        if task["state"] not in OPEN:
+            continue
+        label = task["project"]
+        old = receipt.get("internal", {}).get(label)
+        if old and task.get("location") == old:
+            task["location"] = identity(str(project_path(target, label)))
+        elif label in receipt.get("external", {}):
+            task.setdefault("location", receipt["external"][label])
+        if not task.get("session"):
+            continue
+        task["generation"] = task.get("generation", 0) + 1
+        task["checked_attempts"] = -1
+        task.pop("handoff_watch", None)
+        task.pop("handoff_recorded", None)
+        task.pop("checked_files", None)
+        task["handoff_gap"] = "备份恢复后须核对目录和工作稿，确认原会话停止后再接手。"
+        record(task, "restore", task["handoff_gap"], "review" if task["state"] == "active" else None)
+    return dump(tasks).encode()
+
+
 def restore(root, a, public):
     if not a.dest:
         raise ValueError("请提供 --dest 指向新目录。")
@@ -187,6 +256,7 @@ def restore(root, a, public):
         return
     target.mkdir(parents=True)
     if not public:
+        receipt = load(root, f"backups/packages/{verify_id(a.item)}.json")
         private_root(target, True)
         (target / "projects").mkdir()
     for name, raw in checked_files(root, a.item, public):
@@ -197,6 +267,8 @@ def restore(root, a, public):
                 base = private_root(target)
                 if name in ("records/machine.json", "records/gateway.json", "records/scheduled.json"):
                     continue
+                if name == "records/tasks.json":
+                    raw = restore_tasks(target, raw, receipt)
                 if name == "audit/grants.json":
                     grants = decode_json(raw)
                     for row in grants.values():
@@ -205,6 +277,7 @@ def restore(root, a, public):
             elif name == "workspace.json":
                 state = decode_json(raw)
                 state.pop("locations", None)
+                state.pop("junctions", None)
                 raw = dump(state).encode()
         file = safe_child(base, name)
         file.parent.mkdir(parents=True, exist_ok=True)

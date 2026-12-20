@@ -9,9 +9,10 @@ from workspace_common import protected_component, DIRECTORY_MARKER, PROJECT_DIRS
 
 DISTRIBUTION = ("ws.py", "workspace_common.py", "workspace_delivery.py", "workspace_bootstrap.py", "workspace_status.py", "workspace_sources.py", "workspace_intake.py", "workspace_decisions.py", "workspace_profile.py", "workspace_locations.py", "workspace_catalog.py", "workspace_evidence.py", "capabilities.example.json", "ws.cmd",
                 "workspace_runtime.py", "workspace_work.py", "workspace_connect.py", "workspace_skills.py",
+                "workspace_skill_index.py", "workspace_team.py", "workspace_memory.py",
                 "workspace_governance.py", "agents/registry.json", "governance/roles.json",
                 "workspace_archive.py", "workspace_ops.py", "integrations/templates.json",
-                "workspace_context.py",
+                "workspace_context.py", "workspace_sync.py", "workspace_resume.py",
                 "engineering/guide.md", "engineering/coverage.md", "templates/review.md",
                 "README.md", "AGENTS.md", ".gitattributes", ".gitignore", *(f"workflows/{name}.md" for name in WORKFLOWS))
 PUBLIC_MANIFEST = "56c7e43d3bc583825a2b635013a39ca5b5021f6cabe1afdbfbadf18abebd232b"
@@ -228,10 +229,14 @@ def new_project(root: Path, slug: str, title: str, goal: str, example: bool = Fa
         next_step = "将第一份资料放入 materials，在 TASK.md 记下来源与验收条件，再开始处理。"
         if workflow == "code":
             next_step = "在 TASK.md 写下要实现的行为与验收条件，在 work/ 从最小可运行示例开始。"
-    files["HANDOFF.md"] = (f"# {title}交接\n\n**目标**　{goal}\n\n"
+    intro = (f"> 下方是首次登记时的说明。接续前请在工作区根目录运行 `.\\ws.cmd resume {slug}`，"
+             "按当前项目状态和最后一条接续记录判断是否可以推进。\n\n"
+             if external_work else "")
+    files["HANDOFF.md"] = (f"# {title}交接\n\n{intro}**目标**　{goal}\n\n"
                            "**当前状态**　已建项目，任务见 [TASK.md](TASK.md)。尚无本项目的正式成果。\n\n"
                            f"**下一步**　{next_step}\n").encode()
-    config = {"schema": 1, "title": title, "kind": workflow, "inputs": inputs, "methods": methods, "workflow": workflow}
+    config = {"schema": 1, "title": title, "kind": workflow, "inputs": inputs, "methods": methods, "workflow": workflow,
+              "project_state": {"status": "active"}}
     if external_work:
         config["external_work"] = True
     files["project.json"] = json_file(config)

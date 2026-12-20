@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 import uuid
 
 BEIJING = timezone(timedelta(hours=8))
@@ -138,24 +139,55 @@ def state_label(status, reason):
     return PROJECT_STATES[status] + ("　" + reason if reason else "")
 
 
-def atomic_text(path,text, *, expected_bytes=None):
+_UNCHECKED = object()
+
+
+def atomic_text(path,text, *, expected_bytes=_UNCHECKED, prepared=None):
+    """An explicit None is a first save. Never overwrite a file which appeared meanwhile."""
     if linked(path) or (path.exists() and path.stat().st_nlink>1):
         raise ValueError(f"拒绝改写链接文件：{path.name}")
-    tmp=path.parent/(".writing-"+uuid.uuid4().hex)
+    tmp = prepared or path.parent/(".writing-"+uuid.uuid4().hex)
+    if prepared is not None and (linked(tmp) or not tmp.is_file() or tmp.stat().st_nlink != 1 or tmp.stat().st_size):
+        raise ValueError("临时账本文件异常，已保留，请核对后重试。")
+    opened = False
     try:
-        with tmp.open("x",encoding="utf-8",newline="\n") as stream:
+        with tmp.open("r+" if prepared else "x",encoding="utf-8",newline="\n") as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_size or info.st_nlink != 1:
+                raise ValueError("暂存文件已变化。")
+            opened = True
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        if expected_bytes is not None and path.read_bytes() != expected_bytes:
-            raise ValueError(f"{path.name} 在保存期间已被编辑。请保留最新内容并重试。")
-        tmp.replace(path)
+        # Windows readers can briefly deny replacement even while writers are serialized.
+        # Retry the rename only, never replay the operation that produced the file.
+        for delay in (0.01, 0.02, 0.04, 0.08, 0.16, None):
+            if linked(path) or (path.exists() and path.stat().st_nlink > 1):
+                raise ValueError(f"拒绝改写链接文件：{path.name}")
+            if expected_bytes is not _UNCHECKED and expected_bytes is not None and path.read_bytes() != expected_bytes:
+                raise ValueError(f"{path.name} 在保存期间已被编辑。请保留最新内容并重试。")
+            try:
+                if expected_bytes is not None:
+                    tmp.replace(path)
+                elif os.name == "nt":
+                    tmp.rename(path)  # Windows rename fails if the destination exists.
+                else:
+                    os.link(tmp, path)
+                    tmp.unlink()
+                break
+            except FileExistsError:
+                raise ValueError(f"{path.name} 在保存期间已被创建，原文件已保留。请重新核对。") from None
+            except PermissionError as exc:
+                if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                time.sleep(delay)
     finally:
-        tmp.unlink(missing_ok=True)
+        if opened:
+            tmp.unlink(missing_ok=True)
 
 
 @contextmanager
-def workspace_lock(root):
+def workspace_lock(root, *, wait=0):
     # The lock file remains; OS releases its byte lock if a writer exits.
     cache=safe_child(root,".local")
     cache.mkdir(exist_ok=True)
@@ -174,8 +206,15 @@ def workspace_lock(root):
             import fcntl
             lock=lambda:fcntl.flock(stream.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
             unlock=lambda:fcntl.flock(stream.fileno(),fcntl.LOCK_UN)
-        try:lock()
-        except OSError:raise ValueError("另一条命令正在更新工作区，稍后重试即可。") from None
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                lock()
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise ValueError("另一条命令正在更新工作区，稍后重试即可。") from None
+                time.sleep(0.04)
         try:yield
         finally:
             stream.seek(0)
