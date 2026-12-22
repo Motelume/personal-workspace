@@ -1,6 +1,7 @@
 """Project-local Codex collaboration. Tasks are authoritative, delivery cursors disposable."""
 import json
 import os
+from pathlib import Path
 import re
 
 from workspace_common import metadata, project_state, state_label
@@ -105,10 +106,10 @@ def summary(t, root, *, problem=None, hold="", marks=None):
         result["交付历史"] = clean(publication["text"]) + "，当前可用性看智能接续"
     # An attempted edit alone never becomes a successful change. Only use a
     # captured observation relative to the initial scope, without claiming authorship.
-    marks = t.get("checked_files") if t["state"] not in OPEN else t.get("reported_files")
-    if marks and not problem:
+    file_marks = t.get("checked_files") if t["state"] not in OPEN else t.get("reported_files")
+    if file_marks and not problem:
         from workspace_work import inspection
-        compared = inspection(t, marks)
+        compared = inspection(t, file_marks)
         differences = [label + " " + clean(path) for path, label in compared.items()
                        if label in ("已新增", "现已缺失", "内容已变")]
         if differences:
@@ -181,10 +182,14 @@ def check_overlap(rows, project, token, paths, *, exclude=None, extra=()):
         if (task["id"] == exclude or task["state"] not in ("active", "review")
                 or (token and token == task.get("session"))):
             continue
-        reserved = {path_hash(p) for p in claimed_files(task)}
+        claimed = claimed_files(task)
+        reserved = {path_hash(p) for p in claimed}
         reserved.update(task.get("extra_paths", ()))
+        # A future file cannot be another writer's future directory.
+        parents = {path_hash(parent.as_posix()) for p in claimed for parent in Path(p).parents if parent.parts}
         for digest, path in requested.items():
-            if digest in reserved:
+            if (digest in reserved or digest in parents or
+                    any(path_hash(parent.as_posix()) in reserved for parent in Path(path).parents if parent.parts)):
                 raise ValueError(f"同一文件有并行任务　{path} · {task['id']}（{LABEL[task['state']]}）。"
                                  f"先用 sync {project} 核对。请改做其他文件，或待原任务暂停、完成后重读文件。"
                                  "仅在核实旧会话已停止后按接手流程继续。")

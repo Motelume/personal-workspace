@@ -64,7 +64,11 @@ class PushTests(Sandbox):
         self.assertIn("提交元数据", self.git(self.public, "push", self.bare, "main", fail=True))
         self.git(self.public, "commit", "--amend", "--allow-empty", "--author",
                  "Fixture <person@" + "local.test>", "-qm", "ok")
-        self.assertIn("联系邮箱", self.git(self.public, "push", self.bare, "main", fail=True))
+        problem = self.git(self.public, "push", self.bare, "main", fail=True)
+        self.assertIn("联系邮箱", problem)
+        self.assertIn("作者信息", problem)
+        self.assertIn("作者信息", self.cli("privacy", "last", "--public"))
+        self.assertNotIn("local.test", problem)
         self.assertEqual("", self.git(self.bare, "for-each-ref"))
 
     def test_multiple_updates_tag_message_and_target_ref(self):
@@ -89,6 +93,205 @@ class PushTests(Sandbox):
         self.assertIn("路径已隐藏", out)
         self.assertNotIn("BLUE_note-book.txt", out)
         self.assertEqual("", self.git(self.bare, "for-each-ref"))
+
+    def test_explain_unchanged_word_and_retry_with_new_content(self):
+        doc = self.repo / "计划 [1].docx"
+        doc.write_bytes(b"PK\x03\x04\xff")
+        old = self.commit("first")
+        self.git(self.repo, "push", self.bare, "main")
+        self.enable()
+        tip = self.commit("only updated text")
+        out = self.git(self.repo, "push", self.bare, "main", fail=True)
+        for phrase in ("无法自动核验", "Word", "结构不符", "检查不完整", "同一路径", "内容相同",
+                       "首个", "快照", old[:12], tip[:12], doc.name):
+            self.assertIn(phrase, out)
+        self.assertNotIn("命中隐私规则", out)
+        self.assertEqual(old, self.git(self.bare, "rev-parse", "main"))
+        self.git(self.bare, "cat-file", "-e", tip, fail=True)
+        last = self.cli("privacy", "last", "--project", "BlueNotebook")
+        self.assertIn("Word", last)
+        self.assertIn("文件损坏或结构不符", last)
+        self.assertIn("内容相同", last)
+        self.assertIn(tip[:12], last)
+        self.assertNotIn(doc.name, last)
+        for record in (self.data / "cache/privacy-push").glob("*.json"):
+            raw = record.read_text(encoding="utf8")
+            self.assertNotIn(doc.name, raw)
+            self.assertNotIn("refs/", raw)
+            self.assertNotIn(str(self.repo.name), raw)
+        doc.write_bytes(b"PK\x03\x04\xfe")
+        self.commit("changed")
+        out = self.git(self.repo, "push", self.bare, "main", fail=True)
+        self.assertIn("内容不同", out)
+        self.assertNotIn("内容相同", out)
+
+    def test_office_hook_history_redacted_details_and_cache_validation(self):
+        from test_office_privacy import package, MAIL
+        self.enable()
+        book = self.repo / "sheet.xlsx"
+        book.write_bytes(package("xlsx"))
+        (self.repo / "notes.pptx").write_bytes(package("pptx"))
+        (self.repo / "report.docx").write_bytes(package())
+        old = self.commit("clean")
+        self.git(self.repo, "push", self.bare, "main")
+        clean = book.read_bytes()
+        book.write_bytes(package("xlsx", parts={
+            "xl/worksheets/sheet2.xml": '<row><c r="B4"><f>"' + MAIL + '"</f></c></row>',
+            "docProps/core.xml": "<core><creator>NeverEcho</creator></core>",
+            "docProps/thumbnail.jpeg": b"unknown",
+        }))
+        single = self.cli("privacy", "check", "--project", "BlueNotebook", "--file", book.name, code=2)
+        self.assertIn("Excel 公式", single)
+        bad = self.commit("bad")
+        book.write_bytes(clean)
+        self.commit("clean again")
+        out = self.git(self.repo, "push", self.bare, "main", fail=True)
+        last = self.cli("privacy", "last", "--project", "BlueNotebook")
+        for msg in (out, last):
+            for expected in ("Excel 公式", "部件 2 · B4", "联系邮箱", "作者", "预览缩略图", bad[:12], "内容不同"):
+                self.assertIn(expected, msg)
+            self.assertNotIn("NeverEcho", msg)
+            self.assertNotIn(MAIL, msg)
+        self.assertEqual(old, self.git(self.bare, "rev-parse", "main"))
+        cache, = (self.data / "cache/privacy-push").glob("*.json")
+        raw = cache.read_text(encoding="utf8")
+        for hidden in (book.name, MAIL, "NeverEcho", "xl/worksheets", "sheet2.xml"):
+            self.assertNotIn(hidden, raw)
+        for field in (0, 1, 2):
+            row = json.loads(raw)
+            row["findings"][0][field] = "NeverEcho"
+            cache.write_text(json.dumps(row), encoding="utf8")
+            msg = self.cli("privacy", "last", "--project", "BlueNotebook", code=2)
+            self.assertIn("无效", msg)
+            self.assertNotIn("NeverEcho", msg)
+
+    def test_office_copy_stays_outside_repo_until_explicit_publication(self):
+        from test_office_sanitize import document
+        self.enable()
+        source = self.repo / "original.docx"
+        raw = document()
+        source.write_bytes(raw)
+        args = ("--project", "BlueNotebook", "--file", source.name)
+        self.assertIn("privacy sanitize", self.cli("privacy", "check", *args, code=2))
+        before = self.git(self.repo, "status", "--porcelain")
+        self.cli("privacy", "sanitize", *args, "--apply")
+        self.assertEqual(before, self.git(self.repo, "status", "--porcelain"))
+        self.assertEqual(raw, source.read_bytes())
+        copy, = (self.data / "office-copies").glob("*.docx")
+        shutil.copyfile(copy, self.repo / "clean.docx")
+        self.git(self.repo, "add", "clean.docx")
+        self.git(self.repo, "commit", "-qm", "only the reviewed copy")
+        self.git(self.repo, "push", self.bare, "main")
+        self.git(self.bare, "cat-file", "-e", "main:clean.docx")
+        self.git(self.bare, "cat-file", "-e", "main:original.docx", fail=True)
+        old = self.git(self.bare, "rev-parse", "main")
+        self.commit("original enters history")
+        source.unlink()
+        self.commit("latest tree clean")
+        result = self.git(self.repo, "push", self.bare, "main", fail=True)
+        self.assertIn("最后修改者", result)
+        self.assertEqual(old, self.git(self.bare, "rev-parse", "main"))
+
+    def test_identical_blob_rechecked_under_office_extension(self):
+        self.enable()
+        (self.repo / "a.docx").write_bytes(b"ordinary")
+        (self.repo / "z.txt").write_bytes(b"ordinary")
+        self.commit("duplicate")
+        msg = self.git(self.repo, "push", self.bare, "main", fail=True)
+        self.assertIn("a.docx", msg)
+        self.assertIn("结构不符", msg)
+        self.assertEqual("", self.git(self.bare, "for-each-ref"))
+
+    def test_unavailable_remote_snapshot_and_fresh_branch(self):
+        self.enable()
+        self.file.write_bytes(b"\xff")
+        self.git(self.repo, "commit", "-qam", "unreadable")
+        out = self.git(self.repo, "push", self.bare, "main", fail=True)
+        self.assertIn("新建远端引用", out)
+        self.assertIn("转换", out)
+        oid = self.git(self.repo, "rev-parse", "HEAD")
+        with self.assertRaises(Blocked) as hit:
+            scan(self.repo, Policy(), [("refs/heads/main", oid)], remote_tips=["f" * 40])
+        self.assertIn("无法对比", str(hit.exception))
+        self.assertNotIn("内容相同", str(hit.exception))
+        self.assertNotIn("远端原快照", self.cli("privacy", "check", "--project", "BlueNotebook", code=2))
+        self.assertIn("无记录", self.cli("privacy", "last", "--project", "report"))
+
+    def test_hit_replay_hides_secrets_and_is_replaced_by_pass(self):
+        self.enable()
+        self.cli("setup")
+        self.commit("notice\nPrivateMarker")
+        cfg = self.data / "privacy"
+        cfg.mkdir(exist_ok=True)
+        (cfg / "terms.json").write_text('["PrivateMarker"]')
+        out = self.git(self.repo, "push", self.bare, "main", fail=True)
+        last = self.cli("privacy", "last", "--project", "BlueNotebook")
+        for msg in (out, last):
+            self.assertIn("命中隐私规则", msg)
+            self.assertIn("第 2 行", msg)
+            self.assertIn("禁用词", msg)
+            self.assertNotIn("PrivateMarker", msg)
+        (cfg / "terms.json").write_text("[]")
+        self.git(self.repo, "push", self.bare, "main")
+        last = self.cli("privacy", "last", "--project", "BlueNotebook")
+        self.assertIn("检查通过", last)
+        self.assertNotIn("禁用词", last)
+
+    def test_many_refs_and_missing_file_on_remote_do_not_guess_provenance(self):
+        self.git(self.repo, "push", self.bare, "main")
+        self.enable()
+        (self.repo / "notes[1].docx").write_bytes(b"PK\x03\x04\0")
+        bad = self.commit("changed")
+        self.git(self.repo, "branch", "other")
+        msg = self.git(self.repo, "push", self.bare, "main", "other", fail=True)
+        self.assertIn("多个推送目标", msg)
+        self.assertNotIn("内容相同", msg)
+        msg = self.git(self.repo, "push", self.bare, "main", fail=True)
+        self.assertIn("未找到同一路径", msg)
+        self.git(self.bare, "cat-file", "-e", bad, fail=True)
+
+    def test_damaged_report_never_echoes_text_or_disables_blocking(self):
+        self.enable()
+        self.commit("Blue Notebook")
+        self.git(self.repo, "push", self.bare, "main", fail=True)
+        cache, = (self.data / "cache/privacy-push").glob("*.json")
+        record = json.loads(cache.read_bytes())
+        record["comparison"] = "SHOULD_NEVER_BE_ECHOED"
+        cache.write_text(json.dumps(record), encoding="utf8")
+        msg = self.cli("privacy", "last", "--project", "BlueNotebook", code=2)
+        self.assertNotIn(record["comparison"], msg)
+        self.assertIn("无效", msg)
+        cache.unlink()
+        cache.mkdir()
+        msg = self.git(self.repo, "push", self.bare, "main", fail=True)
+        self.assertIn("禁用词", msg)
+        self.assertIn("未保存检查摘要", msg)
+        self.assertEqual("", self.git(self.bare, "for-each-ref"))
+
+    def test_oversize_path_and_rule_redaction(self):
+        self.enable()
+        (self.repo / "opaque.bin").write_bytes(b"x" * (8 * 1024 * 1024 + 1))
+        self.commit("large")
+        msg = self.git(self.repo, "push", self.bare, "main", fail=True)
+        self.assertIn("8 MiB", msg)
+        self.assertIn("opaque.bin", msg)
+        self.assertIn("无法自动核验", msg)
+        (self.repo / "opaque.bin").rename(self.repo / "zz-Blue-Notebook.bin")
+        self.commit("renamed")
+        msg = self.git(self.repo, "push", self.bare, "main", fail=True)
+        self.assertIn("路径已隐藏", msg)
+        self.assertNotIn("zz-Blue-Notebook", msg)
+        self.assertNotIn("zz-Blue-Notebook", self.cli("privacy", "last", "--project", "BlueNotebook"))
+
+    def test_manual_check_reports_current_branch_before_other_commits(self):
+        self.git(self.repo, "switch", "-qc", "aaa")
+        self.commit("BlueNotebook")
+        self.git(self.repo, "switch", "-q", "main")
+        self.file.write_bytes(b"\xff")
+        self.git(self.repo, "commit", "-qam", "opaque")
+        out = self.cli("privacy", "check", "--project", "BlueNotebook", code=2)
+        self.assertIn("UTF-8", out)
+        self.assertNotIn("禁用词", out)
 
     def test_dynamic_terms_not_stale_after_install(self):
         self.cli("setup")
@@ -260,6 +463,18 @@ class RuleTests(unittest.TestCase):
         Policy(["app", "a"]).content(b"application sample", "public")
         with self.assertRaises(Blocked):
             Policy(["App"]).content(b"app", "public")
+
+    def test_locations_need_to_match_the_reported_rule(self):
+        rules = Policy(["BlueNotebook"])
+        for sample, expected in [("BlueNotebook", True), ("Blue\nNotebook", False)]:
+            with self.assertRaises(Blocked) as hit:
+                rules.content(("person@" + "local.test\n" + sample).encode(), "fixture")
+            msg = str(hit.exception)
+            self.assertIn("禁用词", msg)
+            self.assertNotIn("第 1 行", msg)
+            self.assertEqual(expected, "第 2 行" in msg)
+            self.assertNotIn("local.test", msg)
+            self.assertNotIn("Blue", msg)
 
     def test_escaped_path_and_credential_fixture_scope(self):
         from pathlib import Path

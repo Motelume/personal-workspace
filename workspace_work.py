@@ -38,6 +38,7 @@ def configure(p, key):
         scope = p.add_mutually_exclusive_group()
         scope.add_argument("--requirement", help="仅本任务适用，最多 100 字，完成即移除，不转为记忆")
         scope.add_argument("--clear-requirement", action="store_true", help="清除本任务的临时要求")
+        p.add_argument("--no-push", action="store_true", help="本次 finish 仅在本地完成")
         p.add_argument("--lesson", help="收尾时登记可复用的方法候选")
         p.add_argument("--failure", help="收尾时登记失败原因与防范条件")
     if key != "knowledge":
@@ -53,6 +54,8 @@ def configure(p, key):
 def add(rows, project, title, agent="user", kind="task", after=(), session=None, step=""):
     if any(k not in rows or rows[k]["project"] != project for k in after):
         raise ValueError("找不到依赖的同类记录。")
+    if any(rows[k]["history"][-1]["event"] == "no-change" for k in after):
+        raise ValueError("无变化的编辑尝试不能作为已完成的依赖。")
     task = dict(id=new_id("task" if kind != "todo" else "todo"), project=project,
                 title=required(title, "标题"), agent=agent, kind=kind, after=list(after),
                 session=session, step=step or "", history=[], state="active")
@@ -80,6 +83,8 @@ def bind_check(root, task):
         if task["agent"] == "codex":
             task["history"][-1]["branch_mark"] = current_branch(root, project)
         task["history"][-1]["basis"] = review_basis(project)
+        from workspace_project_sync import snapshot
+        snapshot(root, task)
     except (OSError, ValueError):
         # Verification notes are still valuable. An unbound project fact cannot be recalled.
         task["history"][-1]["basis_unavailable"] = True
@@ -338,10 +343,10 @@ def changed_note(root, task):
     return note
 
 
-def stop_codex(root, task, turn, continued):
+def stop_codex(root, task, turn, continued, *, rows):
     watch = task.get("handoff_watch")
     expected = watch and (watch.get("repair_turn") or watch["turn"])
-    if (turn and expected and turn != expected and not (continued and watch.get("asked"))):
+    if turn and expected and turn != expected:
         return  # A late Stop must not close the next turn.
     note = changed_note(root, task)
     if note:
@@ -355,6 +360,15 @@ def stop_codex(root, task, turn, continued):
             watch["asked"] = True
             return verify_id(task["id"])
     task.pop("handoff_watch", None)
+    # A refused/reverted structured attempt is not completed work or an ongoing lease.
+    if (not note and watch and turn and expected and task["kind"] == "client"
+            and len(task["history"]) == 1 and task.get("targets") == watch["before"]
+            and not any(task["id"] in other["after"] for other in rows.values())
+            and watch["before"] and "unknown" not in watch["before"].values()
+            and not any(task.get(k) for k in ("shell", "planned", "extra_files", "truncated", "team",
+                                               "handoff_recorded", "handoff_gap", "handoff_warning"))):
+        record(task, "no-change", "首次结构化编辑未留下可见变化，已释放范围，未认定完成。", "archived")
+        return
     message = ("本轮进展已记录，任务仍未关闭。" if task.get("handoff_recorded") else
                "本轮结束，尚未确认完成。请核对工作稿和最新交接。")
     record(task, "stop", message, "review")
@@ -515,7 +529,14 @@ def seen(root, task, current):
     git = git_info(folder) if folder != project else None
     if git and git.get("error"):
         raise ValueError("无法确认 Git 工作树，先核对分支。")
-    return identity(dump([task, current, str(folder), git_marker(git) if git else None]))[:16]
+    from workspace_sources import review_basis
+    mark = project_mark(project)
+    evidence = plan_evidence(root, project)
+    basis = review_basis(project)
+    if evidence.startswith("!") or project_mark(project) != mark:
+        raise ValueError("接手依据不完整或正在变化。")
+    return identity(dump([task, current, str(folder), git_marker(git) if git else None,
+                          mark, evidence, basis]))[:16]
 
 
 def recovery_note(root, task):
@@ -546,8 +567,13 @@ def recovery_note(root, task):
     if "checked_files" in task and task["checked_files"] != current_files:
         lines.append("核验后文件已变化，请重新核对。")
     if task["state"] in ("active", "review"):
-        lines.append(f"先核对 records show {task['id']}。旧会话可能仍在运行，确认停止后才可用 records recover 接手。"
-                     f"核对码 --seen {seen(root, task, current_files)}")
+        try:
+            token = seen(root, task, current_files)
+        except (ValueError, OSError):
+            lines.append("接手依据待核对，未生成核对码。请检查最新交接、文件和登记资料。")
+        else:
+            lines.append(f"先核对 records show {task['id']}。旧会话可能仍在运行，确认停止后才可用 records recover 接手。"
+                         f"核对码 --seen {token}")
     return "".join("\n  " + line for line in lines)
 
 
@@ -616,6 +642,8 @@ def task_command(root, a):
     sid = os.environ.get("CODEX_THREAD_ID")
     if name == TASKS and a.op == "start" and a.agent == "codex" and session is None and sid:
         session = identity(identity(sid)[:24])
+    if getattr(a, "no_push", False) and a.op != "finish":
+        raise ValueError("--no-push 仅用于 records finish。")
     if a.waiting_for and a.op != "wait":
         raise ValueError("--waiting-for 仅用于 wait。")
     paths = getattr(a, "path", None)
@@ -677,6 +705,8 @@ def task_command(root, a):
                 from workspace_team import check_actor
                 check_actor(rows, project, session)
                 check_dialog_owner(task)
+                from workspace_project_sync import snapshot
+                snapshot(root, task, starting=True)
         else:
             task = rows.get(verify_id(a.item))
             if not matches(task):
@@ -725,6 +755,7 @@ def task_command(root, a):
                 bind_check(root, task)
         if constraint is not None:
             task["requirement"] = constraint
+            task["had_temporary_scope"] = True
         elif getattr(a, "clear_requirement", False) or a.op == "finish":
             task.pop("requirement", None)
         if paths:
@@ -757,10 +788,10 @@ def task_command(root, a):
             # A plan is not a report. Keep handoff gaps and observed edits intact.
             anchor_plan(root, task, project_for(root, task["project"]))
         result = show(rows, task, root=root)
-        if a.op == "start" and name == TASKS and task.get("session"):
+        if (a.op == "start" or (a.op == "plan" and paths)) and name == TASKS and task.get("session"):
             from workspace_team import plan_hint
             cfg = metadata(project_for(root, task["project"]))
-            suggestion = plan_hint(task) if cfg.get("profile", {}).get("roles") != [] else ""
+            suggestion = plan_hint(task, cfg["workflow"]) if cfg.get("profile", {}).get("roles") != [] else ""
             if suggestion:
                 result += "\n  " + suggestion
     print(result)
@@ -770,6 +801,8 @@ def task_command(root, a):
             learn(root, task, a)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             print(f"任务已关闭，候选记忆保存失败，请用 knowledge inbox 核对。{exc}", file=sys.stderr)
+        from workspace_project_sync import finish
+        finish(root, task, getattr(a, "no_push", False))
 
 
 def auto_event(root, project, agent, session, event, folder=None, targets=(), *, turn=None, continued=False):
@@ -794,14 +827,24 @@ def auto_event(root, project, agent, session, event, folder=None, targets=(), *,
             if not task:
                 task = add(rows, project.name, "客户端工作，待核实进度", agent, "client", session=token)
                 remember_decisions(project, task)
+                from workspace_project_sync import snapshot
+                snapshot(root, task, starting=True)
             if task["state"] in ("paused", "waiting") or blocked(rows, task):
                 raise ValueError("任务暂停或依赖未完成，先核对记录再继续。")
             watch = task.get("handoff_watch")
             new_turn = turn and watch and watch.get("turn") and turn != watch["turn"]
+            # A shell write often has no structured target. It must not consume a turn
+            # boundary and erase the need to repair a previous observable edit.
+            check_scope = targets or task.get("planned") or (new_turn and watch.get("before"))
+            if (agent == "codex" and new_turn and not task.get("reported_files")
+                    and check_scope and (task.get("handoff_gap") or changed_note(root, task))):
+                watch["repair_turn"] = turn
+                return (f"上一轮编辑中断，先核对差异并用 records progress {task['id']} "
+                        "--text 实际进展 --next 下一步 补交接。")
             if agent == "codex" and task.get("reported_files") and (
                     task["state"] == "review" or not watch or new_turn):
                 issue = handoff_issue(root, task, check_project=False)
-                if issue and (targets or task.get("planned")):
+                if issue and check_scope:
                     reason = ("上次报告的文件需要核对，请先读取差异，再用 records progress "
                               + task["id"] + " --text 核对结果 --next 新计划 补交接。")
                     if new_turn and watch.get("noted_at") != task.get("attempts"):
@@ -838,7 +881,7 @@ def auto_event(root, project, agent, session, event, folder=None, targets=(), *,
                             saved[path] = stamp(folder, path)
         elif task and event == "Stop" and task["state"] == "active":
             if agent == "codex":
-                return stop_codex(root, task, turn, continued)
+                return stop_codex(root, task, turn, continued, rows=rows)
             record(task, "stop", "本轮结束，尚未确认完成。请核对工作稿和最新交接。", "review")
 
 

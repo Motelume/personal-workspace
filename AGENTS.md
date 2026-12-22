@@ -2,7 +2,9 @@
 
 **先确认位置。** 如果此处没有 `workspace.json`，这是源码目录。开发程序时阅读 README 和 engineering 中的说明，在临时目录验证，使用 `py -3 -X utf8 -B tests/check_workspace.py --tests` 复测。使用工作区时请从 README 的快速开始初始化独立目录，再到该目录继续。不要在公开仓库中存放个人项目、技能主版本、客户端配置、日志或备份。
 
-同步到 GitHub 前用日常工作区的 `privacy status` 核对保护状态。工作区框架走独立公开副本或 `release`，勿推送私人开发仓库。手动检查用 `privacy check --public` 或 `privacy check --project 项目名`。若自动检查异常或命中旧提交，先核对历史与待发布内容，不跳过钩子。详见[推送前隐私检查](engineering/guide.md#推送前隐私检查)。
+同步到 GitHub 前用日常工作区的 `privacy status` 核对保护状态。工作区框架走独立公开副本或 `release`，勿推送私人开发仓库。手动检查用 `privacy check --public` 或 `privacy check --project 项目名`。若自动检查异常或命中旧提交，先核对历史与待发布内容，不跳过钩子。向用户说明具体规则、可披露的位置、远端原快照对比结果和下一步。无法自动核验时明确说明原因，勿推断已泄露或其余内容已通过。输出缺失可查 `privacy last --project 项目名` 或 `privacy last --public`，核对时间和提交编号，勿引用敏感正文。详见[推送前隐私检查](engineering/guide.md#推送前隐私检查)。
+
+阶段性任务收尾前先用 `autosync status` 核对本机是否启用。已登记自动推送的项目由 Codex 先核对差异，仅提交本任务已验证的文件，再用 `records check` 绑定当前提交并完成交接，最后 `records finish` 会尝试同步。用户要求仅本地时加 `--no-push`。开发工作区框架时，只有启用框架自动同步且本阶段已完成验收，才在本地阶段提交末尾另起一段写 `Workspace-Complete: yes` 触发同步。中间提交、只读任务或用户要求不发布时省略。核对远端结果再汇报，未完成时说明阻断原因，不擅自换远端或强推。
 
 日常可以说“今天做什么”“查看技能”“检查项目”“整理可复用方法”。分别从根目录运行 `.\ws.cmd today`、`.\ws.cmd skill list`、`.\ws.cmd workflow check --project 项目名`、`.\ws.cmd knowledge inbox`。操作和验收步骤见 [使用手册](engineering/guide.md)。开发工作区本身时仍用本文件的工作区流程，切勿把工具开发记到默认项目。
 

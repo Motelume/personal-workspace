@@ -13,6 +13,15 @@ class PromptAdvice(Sandbox):
         self.text = "---\nname: layout-design\ndescription: 海报设计与文档排版\n---\nPRIVATE_SKILL_BODY"
         self.manifest.write_text(self.text, encoding="utf8")
 
+    def test_prompt_skips_repeated_failure_only_on_same_version(self):
+        prompt = "请设计海报，调整排版。"
+        self.assertIn("layout-design", self.ask(prompt))
+        for result in ("failed", "failed", "unverified"):
+            self.cli("skill", "use", "layout-design", "--project", "report", "--result", result)
+        self.assertNotIn("layout-design", self.ask(prompt, "again"))
+        self.manifest.write_text(self.text + " changed", encoding="utf8")
+        self.assertIn("layout-design", self.ask(prompt, "third"))
+
     def ask(self, prompt, sid="reader"):
         payload = dict(cwd=str(self.p), session_id=sid, hook_event_name="UserPromptSubmit", prompt=prompt)
         out = self.cli("hook", "codex", "report", cwd=self.p, stdin=json.dumps(payload))
@@ -57,6 +66,10 @@ class PromptAdvice(Sandbox):
         (self.p / "TASK.md").write_text("换了一类任务", encoding="utf8")
         self.assertNotIn("原始编号", self.ask(prompt, "late"))
         self.assertFalse(self.ask("不要使用任何技能或委派助手，只回答思路", "none"))
+
+    def test_high_risk_without_explicit_request_for_review(self):
+        self.assertIn("只读复核", self.ask("请实现跨模块迁移与回滚"))
+        self.assertNotIn("只读复核", self.ask("请实现跨模块迁移与回滚，独立完成", "solo"))
 
     def test_announcement_has_priority_over_advice(self):
         self.ask("继续这个项目")

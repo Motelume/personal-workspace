@@ -14,7 +14,7 @@ from workspace_sync import clean
 from workspace_work import INBOX, TASKS
 
 KINDS = {"preference": "个人偏好", "project": "项目记忆", "method": "通用方法", "failure": "失败经验"}
-OPS = "inbox suggest show keep approve reject list find retire recall audit".split()
+OPS = "inbox suggest show keep approve reject list find retire recall audit patterns".split()
 
 
 def configure(p):
@@ -105,14 +105,17 @@ def learn(root, task, args):
     check = recent(("check", "checkpoint")) or "尚未核验"
     # Old progress notes can contain a plan superseded by a later check.
     text = args.lesson or recent(("team-accept", "check", "checkpoint")) or args.text or check
-    if text and text != "尚未核验":
+    if text and text != "尚未核验" and (args.lesson or not task.get("had_temporary_scope")):
         candidate(root, project, text, task["id"], task["title"], task=task,
-                  kind="method" if args.lesson else "project", checked=check)
+                  kind="method" if args.lesson else "project", checked=check,
+                  workflow=None if args.lesson else metadata(project)["workflow"])
     failures = [job["text"] for group in task.get("team_history", []) for job in group["jobs"]
                 if job["state"] in ("fail", "blocked")]
-    if args.failure or failures:
+    if args.failure or (failures and not task.get("had_temporary_scope")):
         candidate(root, project, args.failure or "；".join(failures)[:3600], task["id"], task["title"],
                   task=task, kind="failure", checked=check)
+    if not task.get("had_temporary_scope") and patterns(root, project, for_task=task["id"]):
+        print(f"多项独立核验发现重复经验，复核可用 knowledge patterns --project {project.name}。仍仅保留在本项目。")
 
 
 def check_source(root, item, *, cache=None):
@@ -171,7 +174,17 @@ def share_path(root, key):
     return safe_child(root, f"knowledge/{verify_id(key)}.json")
 
 
-def shared(root, key, item):
+def sharing_policy(root, project, cache):
+    from workspace_privacy import policy
+    key = ("sharing-policy", project)
+    if cache is None:
+        return policy(root, sharing_from=project)
+    if key not in cache:
+        cache[key] = policy(root, sharing_from=project)
+    return cache[key]
+
+
+def shared(root, key, item, *, cache=None):
     if item["state"] != "approved":
         raise ValueError("尚未批准共享。")
     path = share_path(root, key)
@@ -180,6 +193,9 @@ def shared(root, key, item):
     row = read_json(path)
     if row.get("state") != "approved" or item.get("published") != identity(row):
         raise ValueError("共享副本已变化。")
+    rules = sharing_policy(root, item["project"], cache)
+    if rules.reason(" ".join(row.get(k, "") for k in ("text", "topic", "when"))):
+        raise ValueError("共享内容命中当前隐私规则，请重新核对。")
     return row
 
 
@@ -187,7 +203,7 @@ def issue(root, key, item, *, cache=None):
     try:
         check_source(root, item, cache=cache)
         if item["state"] == "approved":
-            shared(root, key, item)
+            shared(root, key, item, cache=cache)
     except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
         return str(exc) or "无法验证来源。"
     return ""
@@ -198,7 +214,7 @@ def approved(root, items=None):
     cache = {}
     for key, item in rows.items():
         if item["state"] == "approved" and not issue(root, key, item, cache=cache):
-            yield key, shared(root, key, item)
+            yield key, shared(root, key, item, cache=cache)
 
 
 def revoked_hints(root, project, prior, checked):
@@ -224,6 +240,51 @@ def revoked_hints(root, project, prior, checked):
     return tracked
 
 
+def term_hit(term, text):
+    if not term:
+        return False
+    if term.isascii():
+        return bool(re.search(r"(?<![a-z0-9_])" + re.escape(term) + r"(?![a-z0-9_])", text))
+    return term in text
+
+
+def patterns(root, project, *, for_task=None):
+    """Only revalidate sources for repeated signatures, keeping task closure inexpensive."""
+    groups, cache = {}, {}
+    for key, item in load(root, INBOX).items():
+        if (item["project"] != project.name or item["state"] not in ("pending", "local")
+                or not item.get("task") or item.get("kind") not in ("method", "project", "failure")):
+            continue
+        text = item["text"]
+        if (len(text) < 6 or "[已隐藏]" in text or not item.get("checked") or item["checked"] == "尚未核验"):
+            continue
+        signature = (item["kind"], item.get("workflow"), " ".join(text.casefold().split()))
+        groups.setdefault(signature, []).append((key, item))
+    rows = []
+    for group in groups.values():
+        ids = {item["task"] for _, item in group}
+        if len(ids) < 2 or (for_task and for_task not in ids):
+            continue
+        rules = sharing_policy(root, project.name, cache)
+        sources = {}
+        for key, item in group:
+            if rules.reason(item["text"]):
+                continue
+            try:
+                check_source(root, item, cache=cache)
+                task = cache[TASKS][item["task"]]
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+            if task.get("had_temporary_scope") or not any(e["event"] in ("check", "checkpoint") for e in task["history"]):
+                continue
+            sources[item["task"]] = (key, item)
+        if len(sources) >= 2 and (not for_task or for_task in sources):
+            _, first = next(iter(sources.values()))
+            rows.append(dict(kind=first["kind"], text=first["text"], count=len(sources),
+                             candidates=[key for key, _ in sources.values()]))
+    return rows
+
+
 def recall(root, project, query="", *, limit=6, ledger=None, only_kind=None, conditional=False, receipts=None):
     """Only approved text crosses a project boundary. Conditions are filters, never instructions."""
     cfg = metadata(project)
@@ -240,23 +301,30 @@ def recall(root, project, query="", *, limit=6, ledger=None, only_kind=None, con
             continue
         local = item["state"] == "local"
         try:
-            row = item if local else shared(root, key, item)
+            row = item if local else shared(root, key, item, cache=cache)
         except (ValueError, OSError, KeyError, TypeError, AttributeError):
             continue
         when = row.get("when") or ""
         terms = [t.strip().casefold() for t in re.split("[,，]", when) if t.strip()]
-        if (conditional and not terms) or (when and not any(t in query for t in terms)):
+        hits = [t for t in terms if term_hit(t, query)]
+        if (conditional and not terms) or (when and not hits):
             continue
         kind = item.get("kind", "method")
         label = KINDS[kind]
         if query:
             text = (row["topic"] + " " + row["text"]).casefold()
             words = re.findall(r"[\w-]+", query)
-            if not terms and kind != "preference" and not any(t in text for t in words) and row["topic"].casefold() not in query:
+            if (not terms and kind != "preference" and not any(term_hit(t, text) for t in words)
+                    and not term_hit(row["topic"].casefold(), query)):
                 continue
         summary = dict(id=key, kind=kind, label=label, scope="本项目" if local else "已确认共享",
                        topic=clean(row["topic"]), text=clean(row["text"]), when=when)
-        matches.append(((bool(terms), local, kind in ("failure", "preference"), row.get("time", "")), summary, item))
+        # A specific approved trigger beats an incidental short match, independent of insertion order.
+        relevance = (len(hits), max(map(len, hits), default=0))
+        if hits:
+            summary["matched"] = hits
+        matches.append(((bool(terms), relevance, local, kind in ("failure", "preference"),
+                         row.get("time", "")), summary, item))
     result = []
     for _, summary, item in sorted(matches, key=lambda p: p[0], reverse=True):
         if len(result) >= limit:
@@ -319,6 +387,8 @@ def review(root, a, items, key):
         if re.search(r"(?i)(?:[a-z]:[\\/]|\\\\[^\\\s]+\\|(?<!:)//[^/\s]+/|/(?:home|users)/|[\w.+-]+@[\w.-]+\.\w+|\b(?:task|grant)-[a-f0-9]{12}|\[已隐藏\])",
                      " ".join(public.values())):
             raise ValueError("共享内容含私人路径、标识或凭据提示，请先脱敏。")
+        if sharing_policy(root, item["project"], None).reason(" ".join(public.values())):
+            raise ValueError("共享正文、主题或条件含私人标识，请先脱敏。")
         path = share_path(root, key)
         if path.exists():
             if not path.is_file() or path.stat().st_nlink != 1:
@@ -358,6 +428,15 @@ def run(root, a):
                         a.topic, kind=a.kind or "method", when=a.when, checked=a.checked,
                         expires=a.until, workflow=a.workflow, repo=bool(a.repo_source))
         print(key)
+        return
+    if a.op == "patterns":
+        rows = patterns(root, project_for(root, a.project))
+        if a.json:
+            print(json.dumps(rows, ensure_ascii=False))
+        else:
+            for row in rows:
+                print(KINDS[row["kind"]], row["count"], "项独立记录", row["text"], "、".join(row["candidates"]))
+            print("重复经验待复核", len(rows), "组。先查 knowledge show，不自动批准或跨项目共享。")
         return
     if a.op == "recall":
         rows = recall(root, project_for(root, a.project), a.item or "", limit=50, only_kind=a.kind)

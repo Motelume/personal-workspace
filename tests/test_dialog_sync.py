@@ -42,6 +42,20 @@ class DialogSync(Sandbox):
         return self.cli("records", "start", title, "--project", "report", "--agent", "codex",
                         "--session", alias(sid), *options).split()[0]
 
+    def test_git_push_reminds_codex_to_report_the_actual_reason_only(self):
+        def invoke(cmd):
+            return self.hook("publisher", "PreToolUse", tool_name="PowerShell",
+                             tool_input={"command": cmd}).get("additionalContext", "")
+        self.assertNotIn("privacy last", invoke("git --no-optional-locks status --short"))
+        msg = invoke('git -C "dir with spaces" push origin main')
+        self.assertIn("privacy last", msg)
+        self.assertIn("无法自动核验", msg)
+        self.assertIn("身份字段待复核", msg)
+        self.assertIn("Office", msg)
+        self.assertIn("用户", msg)
+        self.assertNotIn("dir with spaces", msg)
+        self.assertNotIn("privacy last", invoke("git push-not-a-command"))
+
     def test_open_chats_get_changes_without_copying_conversation_or_repeating(self):
         self.hook("private-beta", "SessionStart")
         self.hook("private-gamma", "SessionStart")

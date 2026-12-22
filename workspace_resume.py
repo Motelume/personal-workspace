@@ -96,6 +96,10 @@ def git_info(folder, *, tip_only=False):
         return {"error": "Git 状态不可用，请在原目录核对分支与差异。"}
 
 
+def revision_label(info):
+    return "尚无提交" if info["commit"] == "(initial)" else info["commit"][:8]
+
+
 def branch_marker(info):
     """A plan follows a branch across normal commits. Detached checkouts follow the object."""
     if not info:
@@ -496,7 +500,7 @@ def session_brief(root, project, session, source, *, receipts=None):
     git = data["git"]
     if git and not git.get("error"):
         branch = bounded(git["branch"], 40, "分支名见智能接续")
-        offer(f"{branch}@{git['commit'][:8]} 变更{git['changed']} 未跟踪{git['untracked']}")
+        offer(f"{branch}@{revision_label(git)} 变更{git['changed']} 未跟踪{git['untracked']}")
     if mine and not mine["gap"] and mine["progress"] and source in ("compact", "resume"):
         offer(bounded(mine["progress"], 80, "进展较长，查 records show " + mine["id"]))
     if data["release"]["version"]:
@@ -533,7 +537,7 @@ def render(data):
         rows.append("任务目标　" + data["goal"])
     git = data["git"]
     if git and not git.get("error"):
-        rows.append(f"Git　{git['branch']} · {git['commit'][:8]} · 受管变更 {git['changed']} · 未跟踪项 {git['untracked']}")
+        rows.append(f"Git　{git['branch']} · {revision_label(git)} · 受管变更 {git['changed']} · 未跟踪项 {git['untracked']}")
         rows.append(f"已暂存 {git['staged']} · 未暂存 {git['unstaged']} · 冲突 {git['conflicts']}")
         if git.get("sampled", 128) < git["changed"] + git["untracked"]:
             rows.append("仅抽查前 128 项文件属性。关键依据须单独核验。")

@@ -240,6 +240,18 @@ def validated_feedback(root, rows, state, project):
         row["feedback"] = sorted(history[group(row)], key=lambda e: e["time"])
 
 
+def outcome(events):
+    # Unverified uses cannot erase earlier evidence. The caller scopes by project and version.
+    recent = [e["result"] for e in events if e.get("result") in ("verified", "failed")][-4:]
+    if not recent:
+        return 0, ""
+    if recent[-2:] == ["failed", "failed"]:
+        return -8, "本项目同版连续未通过，建议复核"
+    latest = recent[-1] == "verified"
+    score = (3 if latest else -3) + sum(1 if x == "verified" else -1 for x in recent[:-1])
+    return score, "本项目同版上次通过" if latest else "本项目同版上次未通过"
+
+
 def recommend(rows, text, pref, selected=None):
     terms, wanted = tokens(text), set(topics(text))
     candidates = {}
@@ -279,11 +291,12 @@ def recommend(rows, text, pref, selected=None):
             reasons.append("点名")
         if not score:
             continue
-        prior = row.get("feedback", [])
-        if prior and prior[-1].get("result") in ("verified", "failed"):
-            good = prior[-1]["result"] == "verified"
-            score += 3 if good else -3
-            reasons.append("本项目同版上次通过" if good else "本项目同版上次未通过")
+        adjustment, reason = outcome(row.get("feedback", []))
+        if reason:
+            if adjustment <= -8 and not exact:
+                continue
+            score += adjustment
+            reasons.append(reason)
         # Only collapse identical managed mirrors. A homonym is never silently preferred.
         group = (key, row["hash"]) if row["managed"] and row["hash"] else entry
         if score > 0 and (group not in candidates or score > candidates[group][0]):

@@ -21,7 +21,7 @@ SOURCES = {"codex": ".codex/skills", "claude": ".claude/skills", "agents": ".age
 
 
 def configure(p, key):
-    p.add_argument("op", choices="list scan doctor select similar group usage use init import adopt update sync versions restore disable enable pack bundle".split())
+    p.add_argument("op", choices="list scan doctor audit select similar group usage use init import adopt update sync versions restore disable enable pack bundle".split())
     p.add_argument("name", nargs="?", help="技能名称、搜索关键词或包名")
     p.add_argument("--category", choices=(*TOPICS, "其他"), help="按用途筛选")
     p.add_argument("--json", action="store_true", help="输出扫描统计与入口编号")
@@ -279,7 +279,21 @@ def select(root, a, rows, state=None):
         saved = state.get("groups", {}).get(group)
         if not saved:
             raise ValueError("未找到该组合。")
-        selected = {item["entry"] for item in saved}
+        selected = set()
+        lookup = {r["entry"]: r for r in rows if "issue" not in r}
+        for item in saved:
+            row = lookup.get(item["entry"])
+            if row and row["managed"] and not row["hash"]:
+                try:
+                    row["hash"] = digest(row["path"])
+                    row["version"] = row["hash"][:12]
+                    row["mark"] = row["mark"].replace(" · 新发现，尚未核验包版本", "")
+                except (ValueError, OSError):
+                    row = None
+            if not row or not row["hash"] or row["version"] != item["version"] or row["review"]:
+                print("跳过组合成员", item["entry"], "缺失或版本变化，请先核对 skill group。")
+                continue
+            selected.add(item["entry"])
     from workspace_skill_index import preferred_entries, host_context, validated_feedback, with_mirrors
     rows = host_context(rows, getattr(a, "client", "codex"), getattr(a, "available", None), filter_client=True)
     preferred = preferred_entries(catalog, pref, rows)
@@ -300,7 +314,7 @@ def select(root, a, rows, state=None):
     print("建议仅供选择。使用前读取原技能要求，核对显式授权，实际调用后用 skill use 记录。")
 
 
-def prompt_skill(root, cfg, text, topics):
+def prompt_skill(root, cfg, text, topics, project=None):
     """One candidate name. Never load the dependency tree or trust a cached plugin."""
     from workspace_skill_index import tokens
     base = safe_child(Path.home(), SOURCES["codex"])
@@ -310,7 +324,8 @@ def prompt_skill(root, cfg, text, topics):
     keys = cfg.get("profile", {}).get("skills", catalog["defaults"].get("skills", []))
     if not keys and "skills" in cfg.get("profile", {}):
         return ""
-    masters = load(root, INDEX).get("skills", {})
+    state = load(root, INDEX)
+    masters = state.get("skills", {})
     preferred = set()
     for key in keys:
         item = catalog["skills"].get(key, {})
@@ -345,7 +360,21 @@ def prompt_skill(root, cfg, text, topics):
                     continue
             overlap = len(words & tokens(title + " " + desc[:155].split("不适用")[0]))
             if overlap >= 2 or (overlap and title in preferred):
-                choices.append((title in preferred, overlap, title))
+                # Never walk a dependency tree during a prompt. Reuse feedback only
+                # for a provably identical single-manifest package.
+                entry = "s-" + identity(("codex", folder.relative_to(Path.home()).as_posix(), title))[:12]
+                events = state.get("external_usage", {}).get(entry, {}).get("usage", []) + master.get("usage", [])
+                bonus = 0
+                if project and events and all(child.name == "SKILL.md" for child in folder.iterdir()):
+                    from workspace_skill_index import feedback_valid, outcome
+                    version = identity([("SKILL.md", file_digest(manifest))])
+                    cache = {}
+                    prior = [e for e in events if e.get("project") == project and e.get("hash") == version
+                             and feedback_valid(root, e, cache)]
+                    bonus, _ = outcome(sorted(prior, key=lambda e: e["time"]))
+                    if bonus <= -8:
+                        continue
+                choices.append((title in preferred, overlap * 4 + bonus, title))
         except (ValueError, OSError):
             continue
     choices.sort(reverse=True)
@@ -439,10 +468,40 @@ def use(root, a, state, rows):
     print(name, "use", project.name, a.result or "unverified")
 
 
+def audit_skills(root, a, rows, state):
+    from workspace_skill_index import validated_feedback, outcome
+    project = project_for(root, a.project).name if a.project else None
+    available = {r["entry"]: r for r in rows if "issue" not in r}
+    findings = []
+    for row in rows:
+        if "issue" in row:
+            findings.append(("需核对", row["issue"]))
+    findings.extend(similar(rows))
+    for group, members in state.get("groups", {}).items():
+        for saved in members:
+            row = available.get(saved["entry"])
+            if not row or row["review"] or row["version"] != saved["version"]:
+                findings.append(("组合版本待核对", group + " " + saved["entry"]))
+    for entry in state.get("external_usage", {}):
+        if entry not in available:
+            findings.append(("用过的入口已消失", entry))
+    if project:
+        validated_feedback(root, list(available.values()), state, project)
+        for row in available.values():
+            delta, reason = outcome(row["feedback"])
+            if delta < 0:
+                findings.append((reason, row["key"] + " " + row["entry"]))
+    for label, detail in findings:
+        print(label, detail)
+    print("只读核对", len(available), "处入口，", len(findings), "条复核建议。未改动技能或组合。")
+
+
 def query(root, a, home, state):
     fast = a.op == "select" and not a.full
-    cache = SearchCache(root, home, full=a.full or a.op == "doctor" or fast)
+    cache = SearchCache(root, home, full=a.full or a.op in ("doctor", "audit") or fast)
     rows = list(inventory(root, home, state, cache=cache, fast=fast))
+    if a.op == "audit":
+        return audit_skills(root, a, rows, state)
     errors = [r["issue"] for r in rows if "issue" in r]
     changes = cache.changes()
     if a.op in ("scan", "list"):
@@ -599,7 +658,7 @@ def run(root, a):
         raise ValueError("--remove 仅用于 group。")
     if a.result and a.op != "use":
         raise ValueError("--result 仅用于 use。")
-    if a.op in ("list", "doctor", "scan", "similar", "select"):
+    if a.op in ("list", "doctor", "audit", "scan", "similar", "select"):
         return query(root, a, home, state)
     if a.op == "usage":
         return usage(root, a, state)

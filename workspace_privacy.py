@@ -5,18 +5,104 @@ from pathlib import Path
 import re
 import subprocess
 import unicodedata
+from urllib.parse import unquote
 
 from workspace_locations import read_locations
+import workspace_office as office
 from workspace_runtime import engine, load
 
 
+HIT = "命中隐私规则"
+UNKNOWN = "无法自动核验"
+DENIED = "推送策略限制"
+METADATA_FIELDS = {b"author": "作者信息", b"committer": "提交者信息", b"tagger": "标签创建者"}
+# Only constant rule labels and suggestions may be replayed from a local receipt.
+REASONS = {
+    "私人项目名或禁用词": (HIT, "核对项目名、别名和禁用词，脱敏后复查相关历史。"),
+    "私人绝对路径": (HIT, "改用相对路径，检查历史版本是否仍含私人目录。"),
+    "疑似凭据或私钥": (HIT, "移除凭据并核对历史。如已暴露，请在对应服务撤销或轮换。"),
+    "联系邮箱": (HIT, "核对提交身份、说明或文件中的邮箱。新提交可用 GitHub 无回复邮箱，旧记录仍需复核。"),
+    "疑似手机号": (HIT, "核对联系方式并脱敏，检查旧提交中是否仍有原值。"),
+    "受保护的文件名": (HIT, "核对该路径是否包含私人配置或原始资料，将其排除在公开历史之外。"),
+    "Word 文档": (UNKNOWN, "在本机核对正文、批注、修订、属性和嵌入文件。公开时另备可核验的脱敏文本和干净历史。"),
+    "非 UTF-8 内容": (UNKNOWN, "确认文件类型。文本请转换为 UTF-8，其他格式需单独审查并准备可核验的发布版本。"),
+    "二进制内容": (UNKNOWN, "单独核对实际文件，准备可核验的发布版本，勿只改扩展名。"),
+    "未核验的 LFS 内容": (UNKNOWN, "这里只看到了 LFS 指针，请单独核对实际文件。"),
+    "对象超过 8 MiB": (UNKNOWN, "单独审查大文件，准备不含未核验大对象的公开历史。"),
+    "未核验的子模块": (UNKNOWN, "请单独核验子模块指向的仓库和版本。"),
+    "历史对象缺失": (UNKNOWN, "在完整克隆中重新检查，浅克隆可能缺少父提交。"),
+    "项目禁止推送": (DENIED, "核对项目的本机推送策略和授权，不要跳过钩子。"),
+    "私人工作区禁止直接推送": (DENIED, "请使用独立公开副本或 release。"),
+    "隐私配置异常": (UNKNOWN, "核对本机项目登记与隐私配置，再运行 privacy status。"),
+    "Office 无法安全生成副本": (UNKNOWN, "保留原件，请在原应用中人工核对后再试。"),
+    "检查未完成": (UNKNOWN, "运行 privacy status 核对钩子和项目配置，再在完整仓库中复查。"),
+}
+REVIEW = "需人工复核"
+REASONS.update({rule: (REVIEW if rule == office.IDENTITY else UNKNOWN, advice)
+                for rule, advice in office.ADVICE.items()})
+COMPARISONS = {
+    "same": "该文件与远端原快照同一路径的内容相同。完整历史检查也覆盖已有文件。",
+    "changed": "该文件与远端原快照同一路径的内容不同，需核对变更来源。",
+    "absent": "远端原快照未找到同一路径，不能据此判断首次引入时间。",
+    "new": "新建远端引用，没有该引用的旧快照可供对比。",
+    "unknown": "本地无法对比远端原快照，文件来源待核实。",
+    "multiple": "涉及多个推送目标，未将问题归到单一远端快照。",
+}
+
+
 class Blocked(ValueError):
-    """Only rule names, object IDs and already checked paths belong in diagnostics."""
+    """Keep printable locations separate from the path-free receipt."""
+    def __init__(self, message, rule="检查未完成", *, line=None):
+        super().__init__(message)
+        self.rule = rule
+        self.line = line
+        self.snapshot = self.blob = self.comparison = self.base = ""
+        self.path = self.field = self.prefix = ""
+        self.document, self.findings = "", []
+        self.copy_review = False
+
+    def __str__(self):
+        category, advice = REASONS[self.rule]
+        number = f" 第 {self.line} 行" if self.line else ""
+        rows = [f"{category} · {self.rule}{number}"]
+        if self.args[0]:
+            rows.append(self.prefix + str(self.args[0]) + (f"（{self.field}）" if self.field else ""))
+        if category == HIT:
+            rows[0] += "（敏感值已隐藏）"
+        if self.findings:
+            rows[0] = f"{category} · {self.document} 文档（仅列代表位置，字段值已隐藏）"
+            grouped = {}
+            for rule, area, loc in self.findings:
+                grouped.setdefault(rule, []).append(area + (" · " + loc if loc else ""))
+            for rule, places in grouped.items():
+                label = "、".join(places)
+                if rule == office.IDENTITY:
+                    rows.append(f"需人工复核　{label}等身份字段非空，可能是人名或应用默认值。")
+                elif rule == office.OPAQUE:
+                    rows.append(f"无法自动核验　{label}。")
+                else:
+                    rows.append(f"{REASONS[rule][0]}　{rule}（{label}）")
+            if any(REASONS[rule][0] == UNKNOWN for rule in grouped):
+                rows.append("检查不完整，不能据此判断有无隐私泄露。")
+            advice = "".join(dict.fromkeys(REASONS[rule][1] for rule in grouped))
+            if not self.copy_review and any(area in {
+                    *office.FIELDS.values(), "预览缩略图", "WMF 预览缩略图", "打印机设置", "批注"
+            } for _, area, _ in self.findings):
+                advice += " 可用 privacy sanitize --project 项目名 --file 相对路径 预览当前文件，仍需核验历史。"
+        elif self.rule == "Word 文档":
+            rows.append("旧版检查器未解析 Word 文档内部，未判定存在隐私泄露。请用新版重新核验。")
+        elif category == UNKNOWN:
+            rows.append("检查未完成，不能据此判断内容是否含隐私。")
+        if self.comparison:
+            base = (" " + self.base) if self.base else ""
+            rows.append(f"对比{base}　" + COMPARISONS[self.comparison])
+        rows.append("下一步　" + advice)
+        return "\n".join(rows)
 
 
 MAX_BYTES = 8 * 1024 * 1024
 OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
-EMAIL = re.compile(r"(?i)[\w.%+-]{1,64}@([\w.-]{1,253}\.[a-z]{2,})\b")
+EMAIL = re.compile(r"(?i)[\w.%+-]{1,64}@([\w.-]{1,253}\.[a-z]{2,})(?![a-z0-9_-])")
 EXAMPLES = {"users.noreply.github.com", "example.com", "example.org", "example.net", "example.invalid"}
 KEY = re.compile(
     r"(?i)-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|"
@@ -46,7 +132,20 @@ def folded(value):
     return SEPARATORS.sub("", unicodedata.normalize("NFKC", value).casefold())
 
 
-def policy(root):
+def project_rules(root, name):
+    from workspace_common import validate_slug
+    options = load(root, f"privacy/projects/{validate_slug(name)}.json")
+    if (not isinstance(options, dict) or set(options) - {"allow_own_name", "terms", "block_push", "aliases"}
+            or any(type(options.get(key, False)) is not bool for key in ("allow_own_name", "block_push"))):
+        raise ValueError()
+    for key in ("terms", "aliases"):
+        values = options.get(key, [])
+        if not isinstance(values, list) or any(not isinstance(x, str) or not folded(x) for x in values):
+            raise ValueError()
+    return options
+
+
+def policy(root, repo=None, *, pushing=False, sharing_from=None):
     try:
         locations = read_locations(root)
         # Protect external IDs and distinctive internal slugs. Single common words
@@ -60,10 +159,31 @@ def policy(root):
         for items in (extra, public):
             if not isinstance(items, list) or any(not isinstance(x, str) or not folded(x) for x in items):
                 raise ValueError()
-        return Policy((names - set(public)).union(extra), [root, root.with_name(root.name + "-data"),
-                                                          *locations.values()])
+        names.difference_update(public)
+        restricted = set(extra)
+        for name in sorted(set(engine().project_ids(root)) | set(locations)):
+            rules = project_rules(root, name)
+            if not rules:
+                continue
+            target = locations.get(name, root / "projects" / name)
+            own = repo is not None and repo == target
+            if own and rules.get("allow_own_name"):
+                names.discard(name)
+            restricted.update(rules.get("aliases", ()))
+            # A shared checkout may inherit restrictions, never a name exemption.
+            shared = False
+            if repo and not own and (target / ".git").exists() and (repo / ".git").exists():
+                from workspace_connect import linked_checkout
+                shared = (linked_checkout(target) or target) == (linked_checkout(repo) or repo)
+            if own or shared or name == sharing_from:
+                restricted.update(rules.get("terms", ()))
+                if pushing and rules.get("block_push"):
+                    raise Blocked("本项目设置了禁止推送。", "项目禁止推送")
+        return Policy(names | restricted, [root, root.with_name(root.name + "-data"), *locations.values()])
+    except Blocked:
+        raise
     except (OSError, ValueError, TypeError, RecursionError):
-        raise Blocked("隐私规则或项目登记无法读取，请核对本机配置。") from None
+        raise Blocked("隐私规则或项目登记无法读取。", "隐私配置异常") from None
 
 
 class Policy:
@@ -74,6 +194,17 @@ class Policy:
         self.paths = {p.as_posix().casefold() for p in (*directories, Path.home()) if p != p.parent}
 
     def reason(self, text, path=""):
+        reason = self._reason(text, path)
+        if reason:
+            return reason
+        # Inspect one decoded representation as well as the original bytes.
+        value = unquote(text) if "%" in text else text
+        if "\\u" in value:
+            value = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), value)
+        if value != text:
+            return self._reason(value, path)
+
+    def _reason(self, text, path):
         if "\0" in text:
             return "二进制内容"
         if any(pattern.search(text) for pattern in self.words):
@@ -109,20 +240,32 @@ class Policy:
                 or not name.isprintable()):
             reason = "受保护的文件名"
         if reason:
-            raise Blocked(f"{where} 命中{reason}，路径已隐藏。")
+            raise Blocked(f"{where}，路径已隐藏。", reason)
 
-    def content(self, data, where, path=""):
+    def content(self, data, where, path="", *, format_hint=""):
         if len(data) > MAX_BYTES:
-            raise Blocked(f"{where} 超过单对象检查上限，请单独审查。")
+            raise Blocked(f"{where} 超过单对象检查上限。", "对象超过 8 MiB")
+        ext = office.suffix(format_hint or path)
+        if ext:
+            if data[:128].partition(b"\n")[0].strip() == b"version https://git-lfs.github.com/spec/v1":
+                raise Blocked(where, "未核验的 LFS 内容")
+            document, findings = office.inspect_office(data, ext, self.reason)
+            if findings:
+                error = Blocked(where, findings[0][0])
+                error.document, error.findings = document, findings
+                raise error
+            return
         try:
             text = data.decode("utf-8-sig")
         except UnicodeError:
-            raise Blocked(f"{where} 无法按 UTF-8 核验，已阻止发布。") from None
+            raise Blocked(f"{where} 无法按 UTF-8 文本核验。", "非 UTF-8 内容") from None
         reason = self.reason(text, path)
         if reason:
-            line = next((n for n, s in enumerate(text.splitlines(), 1) if self.reason(s, path)), None)
-            number = f" 第 {line} 行" if line else ""
-            raise Blocked(f"{where}{number} 命中{reason}，内容已隐藏。")
+            if reason == "二进制内容":
+                raise Blocked(f"{where} 无法按 UTF-8 文本核验。", reason)
+            # A different rule on an earlier line must not be attributed to this match.
+            line = next((n for n, s in enumerate(text.splitlines(), 1) if self.reason(s, path) == reason), None)
+            raise Blocked(where, reason, line=line)
 
 
 def local_env():
@@ -147,10 +290,10 @@ def read_object(proc, oid):
     proc.stdin.flush()
     header = proc.stdout.readline(128).split()
     if len(header) != 3 or header[0].decode() != oid or not header[2].isdigit():
-        raise Blocked("历史对象缺失，请在完整克隆中重新检查。")
+        raise Blocked(f"历史对象缺失 {oid[:12]}。", "历史对象缺失")
     size = int(header[2])
     if size > MAX_BYTES:
-        raise Blocked(f"对象 {oid[:12]} 超过单对象检查上限，请单独审查。")
+        raise Blocked(f"对象 {oid[:12]} 超过单对象检查上限。", "对象超过 8 MiB")
     raw = proc.stdout.read(size)
     if len(raw) != size or proc.stdout.read(1) != b"\n":
         raise Blocked("Git 对象读取中断。")
@@ -161,14 +304,28 @@ def walk(proc, rules, tips):
     # Walk raw parents (including merges) and annotated tag targets. Inspect
     # every tree entry even when a rename reuses an already checked blob.
     seen, trees = set(), set()
-    pending = [(oid, "", "") for oid in tips]
+    pending = [(oid, "", "") for oid in reversed(tips)]
     while pending:
         oid, name, commit = pending.pop()
         if name:
-            rules.path(name, f"提交 {commit} 路径（对象 {oid[:12]}）")
-        if oid in seen or (oid, name) in trees:
+            try:
+                rules.path(name, f"提交快照 {commit} 路径（对象 {oid[:12]}）")
+            except Blocked as exc:
+                exc.snapshot = commit
+                raise
+        # A rename can change the required parser even when the blob is identical.
+        key = (oid, office.suffix(name))
+        if key in seen or (oid, name) in trees:
             continue
-        kind, data = read_object(proc, oid)
+        try:
+            kind, data = read_object(proc, oid)
+        except Blocked as exc:
+            if name:
+                exc.snapshot = commit
+                exc.prefix = f"提交快照 {commit} 路径 {name}，"
+                if exc.rule == "对象超过 8 MiB":
+                    exc.path, exc.blob = name, oid
+            raise
         short = oid[:12]
         if kind == b"tree":
             trees.add((oid, name))
@@ -178,25 +335,44 @@ def walk(proc, rules, tips):
                 mode, part = data[pos:end].split(b" ", 1)
                 pos = end + 1 + len(oid) // 2
                 if mode == b"160000":
-                    raise Blocked(f"提交 {commit} 包含未独立核验的子模块。")
+                    raise Blocked(f"提交快照 {commit} 包含未独立核验的子模块。", "未核验的子模块")
                 if not part or b"/" in part or pos > len(data):
                     raise Blocked("Git 目录结构异常。")
                 child = data[end + 1:pos].hex()
                 path = (name + "/" if name else "") + part.decode("utf8")
                 pending.append((child, path, commit))
             continue
-        seen.add(oid)
+        seen.add(key)
         if kind == b"blob":
-            rules.content(data, f"提交 {commit} 文件 {name or short}", name)
+            where = f"提交快照 {commit} 文件 {name}（对象 {short}）" if name else f"文件对象 {short}"
+            try:
+                rules.content(data, where, name)
+            except Blocked as exc:
+                exc.snapshot, exc.blob, exc.path = commit, oid, name
+                raise
         elif kind in (b"commit", b"tag"):
-            rules.content(data, ("提交元数据 " if kind == b"commit" else "标签 ") + short)
+            try:
+                rules.content(data, ("提交元数据 " if kind == b"commit" else "标签 ") + short)
+            except Blocked as exc:
+                if kind == b"commit":
+                    exc.snapshot = short
+                # Locate metadata without echoing a name, address or commit subject.
+                if exc.line:
+                    rows = data.split(b"\n", exc.line)
+                    if exc.line <= len(rows):
+                        field = rows[exc.line - 1].partition(b" ")[0]
+                        if b"" in rows[:exc.line - 1]:
+                            exc.field = "说明正文"
+                        else:
+                            exc.field = METADATA_FIELDS.get(field, "")
+                raise
             header = data.partition(b"\n\n")[0].splitlines()
             for row in header:
                 if row.startswith((b"author ", b"committer ", b"tagger ")):
                     address = row.rpartition(b"<")[2].partition(b">")[0].lower()
                     if (address != b"workspace@localhost" and
                             address.rpartition(b"@")[2].decode("utf8") not in EXAMPLES):
-                        raise Blocked(f"对象 {short} 含未核准的联系邮箱。")
+                        raise Blocked(f"对象 {short} 含未核准的联系邮箱。", "联系邮箱")
             prefix = b"tree " if kind == b"commit" else b"object "
             if not header or not header[0].startswith(prefix):
                 raise Blocked("Git 历史结构异常。")
@@ -206,17 +382,46 @@ def walk(proc, rules, tips):
             pending.append((header[0][len(prefix):].decode("ascii"), "", short))
         else:
             raise Blocked("遇到无法核验的 Git 对象。")
-    return len(seen) + len(trees)
+    return len({oid for oid, _ in seen}) + len(trees)
 
 
-def scan(repo, rules, updates):
-    tips = set()
+def compare_remote(repo, error, remote_tips):
+    """Explain one rejected snapshot using the old OID supplied by Git, never a tracking ref."""
+    if not error.path or not error.blob or not remote_tips:
+        return
+    if len(remote_tips) != 1:
+        error.comparison = "multiple"
+        return
+    old = remote_tips[0]
+    if not OID.fullmatch(old):
+        return
+    if not old.strip("0"):
+        error.comparison = "new"
+        return
+    error.base = old[:12]
+    error.comparison = "unknown"
+    try:
+        row = git(repo, "--literal-pathspecs", "ls-tree", "--full-tree", "-z", old, "--", error.path)
+    except Blocked:
+        return  # A missing remote object must not obscure the original finding.
+    if not row:
+        error.comparison = "absent"
+        return
+    header, _, path = row.partition("\t")
+    info = header.split()
+    if len(info) == 3 and path == error.path + "\0" and info[1] == "blob" and OID.fullmatch(info[2]):
+        error.comparison = "same" if info[2] == error.blob else "changed"
+
+
+def scan(repo, rules, updates, *, remote_tips=None):
+    # Stable first blocker, even with multiple refs and randomized hash seeds.
+    tips = {}
     for name, oid in updates:
         if not OID.fullmatch(oid):
             raise Blocked("无效的推送目标。")
         if oid.strip("0"):  # Deleting a ref publishes no new object.
             rules.path(name, "远端分支或标签名")
-            tips.add(oid)
+            tips[oid] = None
     if not tips:
         return 0
     try:
@@ -231,7 +436,8 @@ def scan(repo, rules, updates):
             finally:
                 if proc.poll() is None:
                     proc.kill()
-    except Blocked:
+    except Blocked as exc:
+        compare_remote(repo, exc, remote_tips)
         raise
     except (OSError, ValueError, subprocess.SubprocessError):
         raise Blocked("Git 历史读取异常，已阻止发布。") from None

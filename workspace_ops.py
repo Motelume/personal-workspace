@@ -113,7 +113,7 @@ def health(root, clients=False):
             codex_root = state.get("codex_root")
             if "codex" in state["clients"] and not codex_root and linked_checkout(folder):
                 issues.append(f"{project} Codex 需要使用 Git 主检出目录的钩子。")
-            for path, (_, file) in managed_files(folder, state["clients"], codex_root).items():
+            for path, (_, file) in managed_files(folder, state["clients"], codex_root, state.get("codex_entry")).items():
                 if not file.is_file() or file_digest(file) != state["files"][path]["hash"]:
                     issues.append(f"{project} 接入配置变化 {path}")
         except (OSError, ValueError, TypeError, KeyError, AttributeError):

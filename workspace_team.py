@@ -33,6 +33,21 @@ def configure(p):
     p.add_argument("--result", choices=("pass", "fail", "blocked"))
 
 
+def path_role(name):
+    path = name.casefold()
+    if re.search(r"(?:privacy|credential|secret|auth|\.env|\.pem|脱敏|隐私)", path):
+        return "privacy"
+    if re.search(r"(^|/)(?:test[s_./]|spec[s_./])|[_\.](test|spec)\.|测试", path):
+        return "tester"
+    if re.search(r"(^|/)(?:deliverables|release|dist)/|发布", path):
+        return "delivery"
+    if re.search(r"\.(?:csv|jsonl|tsv|xlsx|parquet)$|材料|数据", path):
+        return "evidence"
+    if re.search(r"\.(?:py|js|ts|rs|java|c|cpp|go|sh)$", path):
+        return "reviewer"
+    return "analyst"
+
+
 def propose(title, paths, workflow, limit):
     text = title.casefold()
     signals = [
@@ -43,24 +58,46 @@ def propose(title, paths, workflow, limit):
         ("reviewer", r"审查|代码|实现|重构|开发|迁移|review|refactor"),
         ("analyst", r"架构|依赖|需求|调研|分析|设计"),
     ]
-    roles = [key for key, rule in signals if re.search(rule, text)]
+    intent = [key for key, rule in signals if re.search(rule, text)]
+    risk = set(intent) | {path_role(p) for p in paths}
+    private = "privacy" in risk
+    no_helpers = re.search(
+        r"(?:请勿|不要|不用|不可|不许|不允许|不需要|不|禁止|无需|不得|别)\s*(?:使用|安排|调用|启动|开|派出)?\s*"
+        r"(?:子\s*agent|子代理|助手|并行|委派)|独立完成|(?:do not|don't|never)\s+delegate|"
+        r"\b(?:no|without)\s+(?:helpers?|sub[- ]?agents?)\b", text)
     small = len(paths) <= 1 and re.search(r"错别字|改个字|改字|拼写|标点|typo", text)
-    if small and not set(roles).intersection(("privacy", "delivery")):
-        roles = []
-    complex_work = len(paths) >= 3 or len(roles) >= 2 or "privacy" in roles or "delivery" in roles
-    n = 2 if complex_work else int(bool(roles) or len(paths) > 1)
+    distinct = len({path_role(p) for p in paths})
+    complex_work = (len(paths) >= 3 or distinct >= 2 or len(intent) >= 2 or private
+                    or "delivery" in risk or bool(re.search(r"并发|回滚|迁移|跨模块|恢复|concurren|rollback", text)))
+    solo = no_helpers or (small and not private and "delivery" not in risk)
+    n = 0 if solo else min(limit, 2 if complex_work else int(bool(intent) or len(paths) > 1))
     fallback = ["reviewer", "tester"] if workflow == "code" else ["evidence", "analyst"]
-    chosen = list(dict.fromkeys(roles + fallback))[:min(n, limit)]
-    return dict(goal=clean(title), paths=paths, limit=limit, roles=chosen, lead="主 Agent 负责全部修改、验证与收尾",
-                reasoning=f"{len(paths)} 份文件，匹配职责 " + ("、".join(roles) or "无") + f"，上限 {limit} 人")
+    file_roles = [r for r in ("privacy", "delivery", "tester", "reviewer", "evidence", "analyst") if r in risk]
+    priority = (["privacy"] if private else []) + intent + file_roles + fallback
+    chosen = list(dict.fromkeys(priority))[:n]
+    focus = {role: [] for role in chosen}
+    for path in paths:
+        if chosen:
+            role = path_role(path)
+            focus[role if role in focus else min(chosen, key=lambda r: len(focus[r]))].append(path)
+    for role in chosen:
+        if not focus[role] and paths:
+            # A second pass on one file must ask a different question.
+            largest = max(chosen, key=lambda r: len(focus[r]))
+            focus[role].append(focus[largest].pop() if len(focus[largest]) > 1 else paths[0])
+    complexity = "独立完成" if not n else "单项复核" if n == 1 else "多角度复核"
+    return dict(goal=clean(title), paths=paths, limit=limit, roles=chosen, focus=focus, complexity=complexity,
+                lead="主 Agent 负责全部修改、验证与收尾",
+                reasoning=f"{complexity}，{len(paths)} 份文件，{distinct} 类范围，匹配职责 " +
+                          ("、".join(intent) or "无") + f"，上限 {limit} 人")
 
 
-def plan_hint(task):
+def plan_hint(task, workflow="code"):
     if task.get("team") or task["agent"] != "codex" or task["state"] != "active":
         return ""
-    roles = propose(task["title"], task.get("planned", []), "code", 2)["roles"]
-    if roles:
-        return "建议只读复核，先预览 agent plan --task " + task["id"]
+    plan = propose(task["title"], claimed_files(task), workflow, 2)
+    if plan["roles"]:
+        return "建议只读复核 " + "、".join(plan["roles"]) + "，先预览 agent plan --task " + task["id"]
     return ""
 
 
@@ -225,12 +262,14 @@ def display(data, as_json):
         print(data["lead"], data["reasoning"])
         print("建议", "、".join(data["roles"]) or "主 Agent 独立完成")
         for role in data["roles"]:
-            print(role, GOALS[role])
+            print(role, GOALS[role], "优先核对", "、".join(data["focus"][role]) or "待声明路径")
         return
     print(data["task"], data["project"], data["goal"], data["status"], "截止", data["expires"])
     print("范围", "、".join(data["paths"]), "历史轮次", data["history"])
     for job in data["jobs"]:
         print(job["id"], job["role"], STATES[job["state"]], job["instruction"])
+        if job.get("focus"):
+            print("  优先核对", "、".join(job["focus"]))
         if job.get("progress"):
             print("  最近进展", job["progress"]["text"], job["progress"]["time"])
         if job.get("text"):
@@ -251,7 +290,9 @@ def plan_for(root, a, task=None):
         raise ValueError("替换范围需给已有分工指定新的 --path。")
     existing = [] if a.replace_paths else claimed_files(task or {})
     paths = resolve_files(root, project, list(dict.fromkeys([*existing, *(a.path or ())])))
-    return propose(title, paths, metadata(project)["workflow"], a.limit)
+    cfg = metadata(project)
+    limit = 0 if cfg.get("profile", {}).get("roles") == [] else a.limit
+    return propose(title, paths, cfg["workflow"], limit)
 
 
 def create(root, a, task, rows, project):
@@ -286,7 +327,7 @@ def create(root, a, task, rows, project):
     if task.get("team"):
         task.setdefault("team_history", []).append(dict(**task["team"], replaced=clean(required(a.text))))
     task["planned"] = plan["paths"]
-    jobs = [dict(id=new_id("job"), role=role, state="pending",
+    jobs = [dict(id=new_id("job"), role=role, state="pending", focus=plan["focus"][role],
                  instruction="只读，不执行项目脚本、不写文件。仅复核本次范围。" + GOALS[role] +
                              " 交回结论、文件位置和未核实项。") for role in plan["roles"]]
     team = task["team"] = dict(id=new_id("round"), goal=plan["goal"], paths=plan["paths"],

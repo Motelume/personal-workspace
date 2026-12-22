@@ -2,7 +2,7 @@
 
 把项目目标、有效决定、验证结果和下一步保存在本地，让新对话从项目文件接续工作。已有代码和文稿可以留在原目录。支持 Codex 和 Claude Code 按项目接入，也可以只使用命令行。
 
-**推送保护**　运行 `.\ws.cmd privacy status` 查看本机覆盖范围。[推送前隐私检查](engineering/guide.md#推送前隐私检查) 会检查准备推送的整段历史，包括最新文件里已删除的内容。首次安装先预览 `.\ws.cmd privacy install --all --auto`。
+**推送保护**　运行 `.\ws.cmd privacy status` 查看本机覆盖范围。推送被拦后，可用 `.\ws.cmd privacy last --project 项目名` 或 `.\ws.cmd privacy last --public` 查看最近一次钩子检查的原因和处理建议。[推送前隐私检查](engineering/guide.md#推送前隐私检查) 会检查准备推送的整段历史，包括最新文件里已删除的内容。首次安装先预览 `.\ws.cmd privacy install --all --auto`。
 
 ## 快速开始
 

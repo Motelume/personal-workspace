@@ -38,6 +38,7 @@ def configure(p, key):
         p.add_argument("--client", action="append", choices=CLIENTS)
         p.add_argument("--codex-root", type=Path, help="附加 Git 工作树才需要，显式指定同一仓库的主检出目录")
         p.add_argument("--skip-sessions", action="store_true")
+        p.add_argument("--codex-entry", type=Path, help="独立 Codex 项目入口，限实际 Git 仓库的非仓库直接上级")
     else:
         p.add_argument("--save", action="store_true", help="保存此次对照结果，不覆盖基线")
     p.add_argument("--claude-index", type=Path, help="指定 Claude projects 索引根目录")
@@ -223,7 +224,44 @@ def linked_checkout(folder):
     return common.parent
 
 
-def managed_files(folder, clients, codex_root=None):
+def managed_files(folder, clients, codex_root=None, codex_entry=None):
+    if codex_entry:
+        entry = Path(codex_entry)
+        if (clients != ["codex"] or codex_root or entry != folder.parent or entry == Path.home()
+                or location_issue(entry) or entry.parent == entry or not (folder / ".git").is_dir()
+                or any(protected_component(p) for p in entry.parts)
+                or any((p / ".git").exists() for p in (entry, *entry.parents))):
+            raise ValueError("独立入口只适用于 Codex，须在仓库之外并直接包含实际仓库。")
+        return {name: ("codex", safe_child(entry, name)) for name in CLIENTS["codex"]}
+    return checkout_files(folder, clients, codex_root)
+
+
+def entry_project(root, here, locations):
+    """Resolve only the explicitly installed launch directory, never its siblings."""
+    for name, folder in sorted(locations.items(), key=lambda pair: -len(pair[1].parts)):
+        if not here.is_relative_to(folder.parent):
+            continue
+        info = load(root, f"backups/connections/{name}.json")
+        if not isinstance(info, dict):
+            raise ValueError("接入记录异常，请核对 connect。")
+        if not info.get("codex_entry"):
+            continue
+        if (here != folder.parent or not isinstance(info["codex_entry"], str)
+                or Path(info["codex_entry"]) != folder.parent):
+            raise ValueError("当前位置不属于该入口的开发仓库，请进入已关联目录或明确指定项目。")
+        if info.get("directory") != str(folder) or info.get("status") != "installed" or location_issue(folder):
+            raise ValueError("Codex 项目入口与原目录已不一致，请核对 connect。")
+        files = managed_files(folder, info.get("clients"), codex_entry=here)
+        receipts = info.get("files")
+        for key, (_, file) in files.items():
+            receipt = receipts.get(key) if isinstance(receipts, dict) else None
+            if not isinstance(receipt, dict) or identity(contents(file) or b"") != receipt.get("hash"):
+                raise ValueError("Codex 入口配置已变化，请先核对 connect。")
+        return name
+    return None
+
+
+def checkout_files(folder, clients, codex_root=None):
     home = folder
     if codex_root:
         home = Path(codex_root).absolute()
@@ -262,7 +300,13 @@ def connect(root, project, folder, a):
         if main:
             raise ValueError(f'Codex 从主检出目录读取钩子。请核对后指定 --codex-root "{main}"。'
                              "如已接入，先用 --remove 撤销原配置。")
-    files = managed_files(folder, clients, codex_root)
+    wanted_entry = str(a.codex_entry.absolute()) if a.codex_entry else None
+    if existing and wanted_entry and existing.get("codex_entry") != wanted_entry:
+        raise ValueError("请先核对并撤销原接入，再更改 Codex 项目入口。")
+    entry = existing.get("codex_entry") or wanted_entry
+    if entry and (project.name not in read_locations(root) or root.is_relative_to(Path(entry))):
+        raise ValueError("独立入口必须对应外部仓库，且不能包含工作区。")
+    files = managed_files(folder, clients, codex_root, entry)
     if existing and (existing["directory"] != str(folder) or
                      (not a.check and set(existing["clients"]) != set(clients))):
         raise ValueError("目录或客户端与原接入不一致。请先在原位置撤销旧接入。")
@@ -270,6 +314,18 @@ def connect(root, project, folder, a):
         raise ValueError("尚未接入。")
     changes = []
     receipt = dict(directory=str(folder), clients=clients, files={}, status="installing")
+    if entry:
+        receipt["codex_entry"] = entry
+        print("Codex 入口", entry, "实际仓库", folder)
+
+    def configured(client, name, raw):
+        data = install_content(root, project, client, name, raw)
+        if entry and name == "AGENTS.md":
+            data += (f"本入口的实际开发目录是 ./{folder.name}。启动后进入该目录，"
+                     "先读其中的 AGENTS.md 和现有项目指引。工作区编辑范围与依据路径相对实际仓库。"
+                     "其他子目录不属于此仓库，不自动纳入。\n")
+        return data.encode()
+
     if codex_root:
         receipt["codex_root"] = codex_root
         print("Codex 从主检出目录读取配置，仅在此工作树启用", folder)
@@ -288,14 +344,14 @@ def connect(root, project, folder, a):
             if a.remove:
                 changes.append((path, raw, backup))
             if a.upgrade:
-                new = install_content(root, project, client, name, backup or b"").encode() if client == "codex" else raw
+                new = configured(client, name, backup or b"") if client == "codex" else raw
                 receipt["files"][name] = dict(old=rec["old"], hash=identity(new))
                 if new != raw:
                     changes.append((path, raw, new))
                     print(client, path, "将升级")
                     continue
         else:
-            new = install_content(root, project, client, name, raw or b"").encode()
+            new = configured(client, name, raw or b"")
             changes.append((path, raw, new))
             receipt["files"][name] = dict(old=base64.b64encode(raw).decode() if raw is not None else None,
                                           hash=identity(new))
@@ -396,6 +452,21 @@ def is_write(payload, *, strict=False, helper=False):
             return bool(re.search(r"""(?:^|\s)["']?--c""", args))
         return True
     return True
+
+
+def push_guidance(payload, project):
+    """Only a fixed reminder reaches the conversation. Never retain command arguments."""
+    data = payload.get("tool_input")
+    if payload.get("agent_id") or not isinstance(data, dict):
+        return ""
+    cmd = data.get("command") or data.get("cmd")
+    if not isinstance(cmd, str) or payload.get("tool_name") == "apply_patch":
+        return ""
+    if not re.search(r"""(?i)\bgit(?:\.exe)?["']?\s+(?:-[^;&|\r\n]{0,512}\s+)?push(?=\s|$|[;&|])""", cmd):
+        return ""
+    return ("若 Workspace 拦截推送，请向用户说明规则、可披露的文件或提交位置、远端对比和下一步。"
+            "区分命中隐私规则、身份字段待复核与无法自动核验。Office 文档要说明对应部位。勿复述敏感值、断言其余检查通过或建议跳过钩子。"
+            f"输出缺失时用 privacy last --project {project}，先核对时间和提交是否相符。")
 
 
 def deny(reason):
@@ -508,12 +579,22 @@ def hook(root, project, a, payload, raw):
     cwd = Path(required(payload.get("cwd"), "cwd"))
     # A linked checkout inherits the main checkout's hooks. Other worktrees
     # must neither create tasks nor receive permission decisions from this one.
+    at_entry = False
+    if a.client == "codex" and connection.get("codex_entry") and cwd.is_absolute():
+        parent = Path(connection["codex_entry"])
+        if cwd == parent:
+            if entry_project(root, cwd, {project.name: folder}) != project.name:
+                raise ValueError("Codex 项目入口需重新核对。")
+            at_entry = True
+        elif cwd.is_relative_to(parent) and not cwd.is_relative_to(folder):
+            print("{}")
+            return
     if a.client == "codex" and inherited_hook(folder, cwd, shared):
         print("{}")
         return
     if directory(root, project) != folder:
         raise ValueError("项目目录关联已变化。")
-    inside = cwd.is_absolute() and cwd.resolve().is_relative_to(folder)
+    inside = at_entry or (cwd.is_absolute() and cwd.resolve().is_relative_to(folder))
     bound = (connection.get("directory") == str(folder) and connection.get("status") == "installed"
              and isinstance(connection.get("clients"), list) and a.client in connection["clients"])
     if a.client == "codex" and inside and not bound:
@@ -524,7 +605,7 @@ def hook(root, project, a, payload, raw):
     # Resolving a path alone would let an unrelated junction receive project context.
     try:
         cwd = project_entry(root, cwd)
-        if not cwd.is_relative_to(folder) or ".." in cwd.parts or location_issue(cwd):
+        if (not at_entry and not cwd.is_relative_to(folder)) or ".." in cwd.parts or location_issue(cwd):
             raise ValueError("未登记的入口")
     except (ValueError, OSError):
         if event == "PreToolUse":
@@ -539,7 +620,7 @@ def hook(root, project, a, payload, raw):
         if a.client == "codex" and event != "Stop" and not payload.get("agent_id"):
             from workspace_sync import updates
             try:
-                budget = max(0, 2200 - len(context) - 1) if event == "SessionStart" else 1860
+                budget = max(0, 2200 - len(context) - 1) if event == "SessionStart" else 1860 - len(context) - bool(context)
                 hint = ""
                 if event == "UserPromptSubmit":
                     from workspace_context import prompt_advice
@@ -596,6 +677,8 @@ def hook(root, project, a, payload, raw):
                     f"records list --project {project.name} --agent codex --session {session}。"
                     f"无本会话任务再用相同参数 records start 标题。{role_hint}"
                     "修改后 records progress 编号 --text 进展 --next 下一步。交接加 --record 编号。勿存私密信息。")
+            if at_entry:
+                lead = f"实际开发目录为 ./{folder.name}，先进入并阅读仓库指引。范围按仓库相对路径登记。" + lead
             if unfinished:
                 lead += "仅确认原会话已停止才可按 records show 的核对码执行 records recover。"
             return respond(lead + "\n" + brief)
@@ -605,6 +688,7 @@ def hook(root, project, a, payload, raw):
             f"普通查询不建任务。修改前先查 records list --project {project.name} --agent {a.client} --session {session}。"
             f"{guide}需要独立新任务且本会话无未关闭任务时才用 records start 标题 --project {project.name} --agent {a.client} --session {session}。"
             "已暂停任务须确认恢复条件。交接、发布和核验命令附加 --record 本次任务编号。" + launcher_hint)
+    reminder = push_guidance(payload, project.name) if event == "PreToolUse" and a.client == "codex" else ""
     try:
         relative = []
         if event == "PreToolUse":
@@ -618,7 +702,7 @@ def hook(root, project, a, payload, raw):
                     from workspace_runtime import prepare_task_write
                     prepare_task_write(root, session)
             if not is_write(payload, helper=bool(payload.get("agent_id"))):
-                return respond()
+                return respond(reminder)
             if payload.get("agent_id"):
                 return deny("子 Agent 仅允许只读检查。")
             from workspace_governance import check_edit
@@ -650,7 +734,7 @@ def hook(root, project, a, payload, raw):
         if event == "PreToolUse":
             return deny(exc)
         raise
-    return respond()
+    return respond(reminder)
 
 
 def run(root, args):

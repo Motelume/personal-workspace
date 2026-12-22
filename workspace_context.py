@@ -79,13 +79,14 @@ def prompt_advice(root, project, prompt, *, receipts=None):
     profile = cfg.get("profile", {})
     if focus and profile.get("skills") != []:
         from workspace_skills import prompt_skill
-        name = prompt_skill(root, cfg, prompt, focus)
+        name = prompt_skill(root, cfg, prompt, focus, project.name)
         if name:
             hints.append("可核对技能 " + name + " 的可用性与说明")
-    if focus and profile.get("roles") != []:
+    if profile.get("roles") != []:
         from workspace_team import propose
         roles = propose(prompt, [], cfg["workflow"], 2)["roles"]
-        if len(roles) == 2 and re.search(r"复核|验收|检查|测试|审查|review|test", prompt, re.I):
+        if len(roles) == 2 and re.search(r"复核|验收|检查|测试|审查|迁移|回滚|跨模块|并发|隐私|脱敏|发布|"
+                                         r"review|test|rollback|privacy|release|concurren", prompt, re.I):
             hints.append("可选只读复核 " + "、".join(roles))
     if not hints:
         return ""

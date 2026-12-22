@@ -147,6 +147,11 @@ def cwd_route(root, here, state=None):
     here = project_entry(root, here, state)
     locations = read_locations(root, state)
     name = location_owner(root, here, locations=locations)
+    if not name:
+        from workspace_connect import entry_project
+        entry = entry_project(root, here, locations)
+        if entry:
+            return entry, "external", locations[entry]
     if name:
         from workspace_connect import other_checkout
         if other_checkout(locations[name], here):

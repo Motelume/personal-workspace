@@ -21,6 +21,31 @@ class SkillIndex(Sandbox):
         (folder/"SKILL.md").write_text(f"---\nname: {name}\ndescription: {description}\n---\n{body}", encoding="utf8")
         return folder
 
+    def test_group_pins_complete_package_and_audit_is_read_only(self):
+        folder = self.install("layout")
+        script = folder / "extra.py"
+        script.write_text("first")
+        self.skill("group", "paper", "--include", "layout", "--apply")
+        self.assertIn("layout", self.skill("select", "排版", "--group", "paper"))
+        script.write_text("other")
+        self.assertIn("无匹配", self.skill("select", "排版", "--group", "paper"))
+        data = self.data / "records/skills.json"
+        before = data.read_bytes()
+        self.assertIn("组合版本待核对", self.skill("audit", "--project", "report"))
+        self.assertEqual(before, data.read_bytes())
+
+    def test_repeated_negative_evidence_survives_unverified_use(self):
+        self.install("layout")
+        for result in ("failed", "failed", "unverified"):
+            self.skill("use", "layout", "--result", result, "--project", "report")
+        self.assertIn("无匹配", self.skill("select", "排版", "--project", "report"))
+        self.assertIn("连续未通过", self.skill("select", "layout", "--project", "report"))
+        self.assertIn("连续未通过", self.skill("audit", "--project", "report"))
+        self.cli("new", "other")
+        self.assertIn("layout", self.skill("select", "排版", "--project", "other"))
+        self.skill("use", "layout", "--result", "verified", "--project", "report")
+        self.assertIn("同版上次通过", self.skill("select", "排版", "--project", "report"))
+
     def test_incremental_refresh_policy_and_independent_home(self):
         folder = self.install("layout")
         script = folder / "script.py"

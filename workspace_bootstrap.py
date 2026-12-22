@@ -12,7 +12,7 @@ DISTRIBUTION = ("ws.py", "workspace_common.py", "workspace_delivery.py", "worksp
                 "workspace_skill_index.py", "workspace_team.py", "workspace_memory.py",
                 "workspace_governance.py", "agents/registry.json", "governance/roles.json",
                 "workspace_archive.py", "workspace_ops.py", "integrations/templates.json",
-                "workspace_privacy.py", "workspace_push.py",
+                "workspace_autosync.py", "workspace_project_sync.py", "workspace_privacy.py", "workspace_office.py", "workspace_sanitize.py", "workspace_push.py",
                 "workspace_context.py", "workspace_sync.py", "workspace_resume.py",
                 "engineering/guide.md", "engineering/coverage.md", "templates/review.md",
                 "README.md", "AGENTS.md", ".gitattributes", ".gitignore", *(f"workflows/{name}.md" for name in WORKFLOWS))
