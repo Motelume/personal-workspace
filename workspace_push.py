@@ -11,6 +11,7 @@ from workspace_common import safe_child, timestamp, workspace_lock
 from workspace_connect import linked_checkout
 from workspace_locations import location_issue, read_locations
 import workspace_office as office
+import workspace_media as media
 from workspace_privacy import (Blocked, COMPARISONS, MAX_BYTES, METADATA_FIELDS, OID, REASONS,
                                git, policy, scan)
 from workspace_runtime import data_file, engine, identity, load, save
@@ -19,8 +20,8 @@ AUTO = "privacy/auto.json"
 
 
 def configure(p, key):
-    p.add_argument("op", choices=("status", "check", "sanitize", "last", "install", "remove"),
-                   help="sanitize 预览 Office 脱敏副本，last 查看本机最近一次推送前检查的脱敏摘要")
+    p.add_argument("op", choices=("status", "check", "report", "sanitize", "last", "install", "remove"),
+                   help="report 汇总各分支和标签的历史风险，sanitize 预览 Office 脱敏副本，last 查看本机最近一次推送前检查的脱敏摘要")
     target = p.add_mutually_exclusive_group()
     target.add_argument("--project", help="按项目名使用已登记的实际目录")
     target.add_argument("--public", action="store_true", help="工作区旁同名加 -public 的公开仓库")
@@ -77,12 +78,13 @@ def last_result(root, repo):
         error = Blocked(location, rule, line=line)
         if "findings" in row or "document" in row:
             findings = row["findings"]
-            if (row["document"] not in office.LABELS or not isinstance(findings, list)
-                    or not 1 <= len(findings) <= office.MAX_FINDINGS):
+            schema = office if row["document"] in office.LABELS else media
+            if (row["document"] not in schema.LABELS or not isinstance(findings, list)
+                    or not 1 <= len(findings) <= schema.MAX_FINDINGS):
                 raise ValueError()
             for item in findings:
                 if (not isinstance(item, list) or len(item) != 3 or item[0] not in REASONS
-                        or item[1] not in office.AREAS or not office.LOCATION.fullmatch(item[2])):
+                        or item[1] not in schema.AREAS or not schema.LOCATION.fullmatch(item[2])):
                     raise ValueError()
             if findings[0][0] != rule:
                 raise ValueError()
@@ -295,7 +297,7 @@ def sanitize(root, repo, file, apply):
     return summary + f"\n已{action}副本　../{root.name}-data/{relative}\n原件和 Git 历史未改动。"
 
 
-def check(root, repo, private, file):
+def check(root, repo, private, file, *, full=False):
     if private:
         raise Blocked("请检查 --public 或指定 --project。", "私人工作区禁止直接推送")
     if file:
@@ -311,6 +313,25 @@ def check(root, repo, private, file):
     updates = [line.split(" ", 1) for line in refs.splitlines()]
     if not updates:
         raise Blocked("没有可核验的本地分支或标签。")
+    if full:
+        from collections import Counter
+        totals = Counter()
+
+        def report(exc):
+            totals[REASONS[exc.rule][0]] += 1
+            print(f"风险项 {sum(totals.values())}　{exc}")
+
+        print("仅核验本地分支和标签。相同路径与版本只列一次，未包含未提交改动。")
+        count = scan(repo, policy(root, repo), updates, report=report)
+        try:
+            policy(root, repo, pushing=True)
+        except Blocked as exc:
+            report(exc)
+        summary = f"核验 {count} 个历史对象，共 {sum(totals.values())} 个阻断项。"
+        if totals:
+            print(summary, "按每项首要类别汇总", "　".join(f"{k} {v}" for k, v in totals.items()))
+            return None
+        return summary
     count = scan(repo, policy(root, repo, pushing=True), updates)
     return f"通过，{len(updates)} 个分支或标签，核验 {count} 个历史对象"
 
@@ -319,7 +340,7 @@ def run(root, a):
     write = a.op in ("install", "remove")
     if a.op == "last" and not (a.project or a.public or a.workspace or a.all):
         raise ValueError("请用 privacy last --project 项目名、--public、--workspace 或 --all 指定查询范围。")
-    if a.op == "check" and not (a.project or a.public):
+    if a.op in ("check", "report") and not (a.project or a.public):
         raise ValueError("核验完整历史请显式指定 --public 或 --project 项目名。")
     if a.op == "sanitize" and (not (a.project or a.public) or not a.file):
         raise ValueError("请用 privacy sanitize --project 项目名 或 --public 并指定 --file 相对路径。")
@@ -334,8 +355,11 @@ def run(root, a):
     errors = 0
     for label, repo, private in targets(root, a):
         try:
-            if a.op == "check":
-                result = check(root, repo, private, a.file)
+            if a.op in ("check", "report"):
+                result = check(root, repo, private, a.file, full=a.op == "report")
+                if result is None:
+                    errors += 1
+                    continue
             elif a.op == "sanitize":
                 result = sanitize(root, repo, a.file, a.apply)
             elif a.op == "last":
@@ -357,6 +381,8 @@ def run(root, a):
             fallback = ("无法安全读取或保存脱敏副本，请核对相对路径、文件和私人目录。"
                         if a.op == "sanitize" else "无法核验仓库或钩子，原配置请人工核对。")
             print(label, str(exc) if isinstance(exc, Blocked) else fallback, file=sys.stderr)
+            if a.op == "report":
+                print("报告不完整，请核对历史与仓库状态。", file=sys.stderr)
             if a.op == "check" and not a.file:
                 print("全历史检查在首个阻断项停止。此处检查本地分支和标签，未与远端比较。", file=sys.stderr)
     if a.auto:

@@ -10,7 +10,7 @@ import workspace_autosync as auto
 
 
 @unittest.skipUnless(shutil.which("git"), "needs Git")
-class Sync(Sandbox):
+class Repo(Sandbox):
     def setUp(self):
         super().setUp()
         self.pub = self.base / (self.root.name + "-public")
@@ -56,6 +56,25 @@ class Sync(Sandbox):
         self.cli("records", "check", task, "--text", "verified")
         return task
 
+    def framework(self):
+        self.git(self.base, "clone", "-q", self.remote, self.pub)
+        self.git(self.root, "init", "-q", "-b", "work")
+        from workspace_bootstrap import DISTRIBUTION
+        for file in DISTRIBUTION:
+            (self.pub / file).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.root / file, self.pub / file)
+        (self.pub / "tests").mkdir()
+        shutil.copyfile(Path(__file__).with_name("check_workspace.py"), self.pub / "tests/check_workspace.py")
+        self.commit(self.pub, "baseline")
+        self.git(self.pub, "push", "origin", "main")
+        self.commit(self.root, "private")
+        self.cli("privacy", "install", "--public", "--apply")
+        self.cli("privacy", "install", "--workspace", "--apply")
+        self.cli("autosync", "enable", "--remote", self.remote, "--apply")
+        self.baseline = self.tip()
+
+
+class Sync(Repo):
     def test_registered_project_finish_updates_upstream_only_after_check(self):
         self.enroll()
         task = self.checked()
@@ -112,23 +131,6 @@ class Sync(Sandbox):
         self.cli("autosync", "pause-projects", "--apply")
         self.cli("records", "finish", self.checked("later"))
         self.assertEqual(self.baseline, self.tip())
-
-    def framework(self):
-        self.git(self.base, "clone", "-q", self.remote, self.pub)
-        self.git(self.root, "init", "-q", "-b", "work")
-        from workspace_bootstrap import DISTRIBUTION
-        for file in DISTRIBUTION:
-            (self.pub / file).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(self.root / file, self.pub / file)
-        (self.pub / "tests").mkdir()
-        shutil.copyfile(Path(__file__).with_name("check_workspace.py"), self.pub / "tests/check_workspace.py")
-        self.commit(self.pub, "baseline")
-        self.git(self.pub, "push", "origin", "main")
-        self.commit(self.root, "private")
-        self.cli("privacy", "install", "--public", "--apply")
-        self.cli("privacy", "install", "--workspace", "--apply")
-        self.cli("autosync", "enable", "--remote", self.remote, "--apply")
-        self.baseline = self.tip()
 
     def test_verified_marker_publishes_only_pinned_blobs(self):
         self.framework()

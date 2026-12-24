@@ -17,6 +17,7 @@ from workspace_runtime import data_file, load, save
 
 CONFIG = "publication/auto.json"
 LAST = "publication/last.json"
+PENDING = "publication/framework-pending.json"
 MAIN = "refs/heads/main"
 MARK = "Workspace-Complete: yes"
 RESULTS = {
@@ -33,7 +34,8 @@ RESULTS = {
     "target": "没有已绑定的独立仓库与跟踪分支，未推送",
     "unverified": "缺少本次提交的文件核验或有未提交改动，未推送",
     "other": "待推送历史含其他任务范围、合并或未核验改动，未推送",
-    "current": "已与跟踪分支一致",
+    "current": "已核对实际远端和跟踪分支，内容一致",
+    "pending": "连接中断或确认未完成。用 autosync queue 核对，恢复后用 autosync drain --project 项目名 --apply 复核。",
     "skip": "本次仅本地完成，未推送",
 }
 
@@ -99,7 +101,7 @@ def installed(root):
     return True
 
 
-def check_state(root, cfg):
+def check_state(root, cfg, candidate_oid=None):
     pub = public(root)
     require(remote_format(cfg["remote"]) and OID.fullmatch(cfg["tip"]) and OID.fullmatch(cfg["source"]))
     require(value(root, "symbolic-ref", "HEAD") == cfg["branch"])
@@ -108,8 +110,11 @@ def check_state(root, cfg):
             and manage(root, pub, False, "status", False) == "已启用")
     require(value(pub, "remote", "get-url", "--all", "origin") == cfg["remote"]
             and value(pub, "remote", "get-url", "--push", "--all", "origin") == cfg["remote"])
-    require(not value(pub, "status", "--porcelain") and value(pub, "rev-parse", "HEAD") == cfg["tip"], "drift")
-    require(remote_tip(pub, cfg["remote"]) == cfg["tip"], "drift")
+    local = value(pub, "rev-parse", "HEAD")
+    require(not value(pub, "status", "--porcelain") and local in (cfg["tip"], candidate_oid), "drift")
+    live = remote_tip(pub, cfg["remote"])
+    require(live in (cfg["tip"], candidate_oid) and (local == cfg["tip"] or live == local), "drift")
+    return live
 
 
 def remote_tip(pub, url, target=MAIN):
@@ -232,30 +237,50 @@ def verify_candidate(pub, oid, changed):
 
 def sync(root, cfg, revision):
     pub = public(root)
+    pending = load(root, PENDING)
+    if pending and cfg["tip"] == pending.get("oid") and cfg["source"] == pending.get("revision"):
+        check_state(root, cfg)
+        save(data_file(root, PENDING), {})
+        pending = {}
     changed = changes(root, cfg, revision)
     if not changed:
+        require(not pending, "drift")
         return "same"
-    check_state(root, cfg)
-    oid = candidate(pub, cfg["tip"], changed)
+    if pending:
+        oid = pending["oid"]
+        require(pending["revision"] == revision and pending["parent"] == cfg["tip"]
+                and OID.fullmatch(oid) and value(pub, "rev-list", "-1", "--parents", oid).split()
+                == [oid, cfg["tip"]], "drift")
+        expected = listing(pub, cfg["tip"])
+        for name, raw in changed.items():
+            expected[name] = ("100644", value(pub, "hash-object", "--stdin", data=raw))
+        require(listing(pub, oid) == expected, "scope")
+        check_state(root, cfg, oid)
+    else:
+        check_state(root, cfg)
+        oid = candidate(pub, cfg["tip"], changed)
     scan(pub, policy(root, pub, pushing=True), [(MAIN, oid)])
     verify_candidate(pub, oid, changed)
     require(load(root, CONFIG) == cfg and installed(root) and value(root, "rev-parse", "HEAD") == revision, "drift")
-    check_state(root, cfg)
+    live = check_state(root, cfg, oid)
     require(changes(root, cfg, revision) == changed, "drift")
+    save(data_file(root, PENDING, True), dict(time=timestamp(), oid=oid, revision=revision, parent=cfg["tip"]))
     save(data_file(root, LAST, True), dict(time=timestamp(), result="push", oid=oid))
+    if live != oid:
+        try:
+            push(pub, cfg["remote"], MAIN, oid, cfg["tip"])
+        except (OSError, subprocess.SubprocessError):
+            raise Stopped("push") from None
     try:
-        push(pub, cfg["remote"], MAIN, oid, cfg["tip"])
-    except (OSError, subprocess.SubprocessError):
-        raise Stopped("push") from None
-    try:
-        require(not value(pub, "status", "--porcelain") and value(pub, "rev-parse", "HEAD") == cfg["tip"]
-                and value(pub, "symbolic-ref", "HEAD") == MAIN, "local")
-        git(pub, "merge", "--ff-only", oid)
+        require(check_state(root, cfg, oid) == oid, "local")
+        if value(pub, "rev-parse", "HEAD") == cfg["tip"]:
+            git(pub, "merge", "--ff-only", oid)
         if value(pub, "rev-parse", "refs/remotes/origin/main") != oid:
             git(pub, "update-ref", "refs/remotes/origin/main", oid, cfg["tip"])
         require(value(pub, "rev-parse", "HEAD") == oid, "local")
         cfg.update(source=revision, tip=oid)
         save(data_file(root, CONFIG), cfg)
+        save(data_file(root, PENDING), {})
     except (OSError, subprocess.SubprocessError, ValueError):
         raise Stopped("local") from None
     return "ok"
@@ -294,18 +319,28 @@ def after_commit(folder):
 
 
 def configure(parser, key):
-    parser.add_argument("op", choices=("status", "enable", "disable", "retry", "projects", "pause-projects"))
+    parser.add_argument("op", choices=("status", "enable", "disable", "retry", "projects", "pause-projects", "queue", "drain"))
+    parser.add_argument("--project", help="queue 或 drain 只处理指定项目")
     parser.add_argument("--remote", help="启用时指定已核对的公开 origin 地址")
     parser.add_argument("--apply", action="store_true", help="写入本机设置或重试验收完成的提交")
 
 
-def control(root, op, apply, remote):
-    from workspace_project_sync import configure_projects
+def control(root, op, apply, remote, project=None):
+    from workspace_project_sync import QUEUE, configure_projects, drain
+    if project and op not in ("queue", "drain"):
+        raise ValueError("只允许为队列指定项目。")
+    if op in ("queue", "drain"):
+        if not project and load(root, PENDING):
+            print("有一笔框架同步待确认，使用 autosync retry --apply 单独复核。")
+        if op == "drain" and not apply:
+            print("仅预览，复核并重试请加 --apply。")
+        return drain(root, project, op == "drain" and apply)
     if op in ("projects", "pause-projects"):
         return configure_projects(root, op, apply)
     cfg = load(root, CONFIG)
     if op == "status":
         configure_projects(root, op, apply)
+        print("待确认同步", len(load(root, QUEUE)) + bool(load(root, PENDING)), "项，详见 autosync queue。")
         print("框架自动同步", "已启用" if cfg and installed(root) else "未启用")
         if cfg:
             print("登记文件", len(cfg["files"]), "公开基线", cfg["tip"][:12])
@@ -361,7 +396,7 @@ def control(root, op, apply, remote):
 
 def run(root, args):
     try:
-        return control(root, args.op, args.apply, args.remote)
+        return control(root, args.op, args.apply, args.remote, args.project)
     except Stopped as exc:
         print("自动同步已停止", RESULTS[str(exc)], file=sys.stderr)
     except Blocked as exc:

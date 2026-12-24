@@ -728,6 +728,10 @@ def task_command(root, a):
                 mark_verified(root, task, a.text)
                 task["checked_files"] = verification_files(root, task)
             if a.op == "finish" and name == TASKS:
+                if task.get("stage_verified") is not None:
+                    if task["stage_verified"] != verification_files(root, task):
+                        raise ValueError("阶段验收后文件变化，请重新核验。")
+                    task.pop("stage_verified")
                 from workspace_team import require_accepted
                 require_accepted(root, task)
                 require_current_check(root, task)
@@ -795,6 +799,10 @@ def task_command(root, a):
             if suggestion:
                 result += "\n  " + suggestion
     print(result)
+    if name == TASKS and a.op == "check" and task.get("stage_base") and task.get("checked_files"):
+        from workspace_stage import passed
+        if passed(a.text):
+            print("已记录通过的验收。核对提交范围请用 stage plan", task["id"])
     if name == TASKS and a.op == "finish":
         try:
             from workspace_memory import learn
@@ -802,7 +810,7 @@ def task_command(root, a):
         except (OSError, ValueError, TypeError, KeyError) as exc:
             print(f"任务已关闭，候选记忆保存失败，请用 knowledge inbox 核对。{exc}", file=sys.stderr)
         from workspace_project_sync import finish
-        finish(root, task, getattr(a, "no_push", False))
+        finish(root, task, getattr(a, "no_push", False) or task.get("stage_local_only", False))
 
 
 def auto_event(root, project, agent, session, event, folder=None, targets=(), *, turn=None, continued=False):
@@ -928,6 +936,8 @@ def checkpoint_task(root, project, args):
     row = check_write_task(root, project, args.record, load(root, TASKS))
     if not row:
         return
+    if row.get("stage_verified") is not None and row["stage_verified"] != verification_files(root, row):
+        raise ValueError("阶段验收后文件已变化，请重新核验。")
     args.record_time = row["updated"]
     args.receipts = {e["receipt"] for e in row["history"] if e.get("receipt")}
     if row["agent"] == "codex" and row.get("session"):
@@ -977,6 +987,8 @@ def notify_progress(root, project, action, args, *, lock_held=False):
                     if action in ("verify", "checkpoint") and (task.get("session") or claimed_files(task)):
                         task["checked_files"] = verification_files(root, task)
                     record(task, "check" if action == "verify" else action, note)
+                    if action == "checkpoint":
+                        task["history"][-1]["acceptance"] = args.checked
                     if action == "checkpoint" and getattr(args, "receipt", None):
                         task["history"][-1]["receipt"] = args.receipt
                     if proof:

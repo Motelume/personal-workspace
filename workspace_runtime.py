@@ -13,6 +13,8 @@ import sys
 from workspace_common import atomic_text, read_json, safe_child, timestamp, workspace_lock
 
 MODULES = {
+    "workspace_consistency": {"reconcile": "核对项目状态与失效记录"},
+    "workspace_stage": {"stage": "按任务核验改动、提交、交接与收尾"},
     "workspace_autosync": {"autosync": "管理项目验收后的推送和框架公开同步"},
     "workspace_push": {"privacy": "核对发布隐私、管理本机 Git 推送前检查"},
     "workspace_sync": {"sync": "查看同一项目的 Codex 对话进展和重叠文件"},

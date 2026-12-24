@@ -390,6 +390,8 @@ def collect(root, project, *, query="", session=None, details=True, ledger=None,
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         memory = []
         risks.append("记忆来源无法核对，本次跳过。请检查 knowledge audit。")
+    from workspace_consistency import warnings
+    risks.extend(warnings(root, name, git=git, ledger=ledger))
     if active:
         # An open task alone is expected on resume. Separate it from substantive hazards.
         if risks or len(active) > 1:
